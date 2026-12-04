@@ -8,7 +8,13 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from video_translator.translator import translate_segments
+from video_translator.translator import (
+    DeepGoogleTranslator,
+    M2M100Translator,
+    _collect_translations,
+    _normalize_lang_code,
+    translate_segments,
+)
 
 
 class TranslationTests(unittest.TestCase):
@@ -131,6 +137,164 @@ class TranslationTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as exc:
                     translate_segments([{"text": "text"}], "fr", src_lang="en", mode=mode)
                 self.assertIn("requested " + repo, str(exc.exception))
+
+    def test_normalize_lang_code_handles_underscore_and_hyphen(self):
+        self.assertEqual(_normalize_lang_code("zh-CN"), "zh")
+        self.assertEqual(_normalize_lang_code("zh_CN"), "zh")
+        self.assertEqual(_normalize_lang_code("EN_us"), "en")
+        self.assertIsNone(_normalize_lang_code(None))
+
+    def test_deep_google_translator_forwards_proxy_and_retries_transient_errors(self):
+        attempts = []
+
+        class TooManyRequests(Exception):
+            pass
+
+        class FakeGoogleTranslator:
+            def __init__(self, source, target, proxies=None):
+                self.source = source
+                self.target = target
+                self.proxies = proxies
+
+            def translate(self, text):
+                attempts.append((self.proxies, text))
+                if len(attempts) == 1:
+                    raise TooManyRequests("rate limited")
+                return f"ok:{text}"
+
+        with patch.dict(sys.modules, {"deep_translator": type("M", (), {"GoogleTranslator": FakeGoogleTranslator})}), \
+             patch("video_translator.translator.time.sleep"):
+            translator = DeepGoogleTranslator("en", "fr", proxy="http://proxy.test:8080", retries=2)
+            self.assertEqual(translator.translate("hello"), "ok:hello")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0][0], {"http": "http://proxy.test:8080", "https": "http://proxy.test:8080"})
+
+    def test_m2m100_indexed_cuda_fallback_eval_truncation_and_tokenizer_check(self):
+        class FakeDevice:
+            def __init__(self, spec):
+                self.spec = spec
+                self.type = spec.split(":")[0]
+
+            def __str__(self):
+                return self.spec
+
+        class FakeEncoded(dict):
+            def to(self, device):
+                self["device"] = str(device)
+                return self
+
+        class FakeTokenizer:
+            def __init__(self):
+                self.src_lang = None
+                self.call_kwargs = None
+
+            def get_lang_id(self, code):
+                return {"en": 1, "zh": 2}[code]
+
+            def __call__(self, text, **kwargs):
+                self.call_kwargs = kwargs
+                return FakeEncoded(input_ids=[[1, 2]])
+
+            def batch_decode(self, generated, skip_special_tokens=True):
+                return [f"decoded:{generated}"]
+
+        class FakeModel:
+            def __init__(self):
+                self.eval_called = False
+                self.moved_to = None
+
+            def to(self, device):
+                self.moved_to = str(device)
+                return self
+
+            def eval(self):
+                self.eval_called = True
+
+            def generate(self, **kwargs):
+                return kwargs["forced_bos_token_id"]
+
+        fake_tokenizer = FakeTokenizer()
+        fake_model = FakeModel()
+        in_inference = []
+
+        class InferenceCtx:
+            def __enter__(self):
+                in_inference.append(True)
+
+            def __exit__(self, *args):
+                in_inference.append(False)
+
+        fake_torch = type(
+            "FakeTorch",
+            (),
+            {
+                "device": FakeDevice,
+                "cuda": type("Cuda", (), {"is_available": staticmethod(lambda: False)}),
+                "inference_mode": staticmethod(lambda: InferenceCtx()),
+            },
+        )
+        fake_transformers = type(
+            "FakeTransformers",
+            (),
+            {
+                "AutoTokenizer": type("AT", (), {"from_pretrained": classmethod(lambda cls, name, **kw: fake_tokenizer)}),
+                "AutoModelForSeq2SeqLM": type("AM", (), {"from_pretrained": classmethod(lambda cls, name, **kw: fake_model)}),
+            },
+        )
+
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_transformers}):
+            translator = M2M100Translator("en", "zh_CN", device="cuda:0")
+            self.assertEqual(str(translator.device), "cpu")
+            self.assertEqual(fake_model.moved_to, "cpu")
+            self.assertTrue(fake_model.eval_called)
+            self.assertEqual(translator.translate("hello"), "decoded:2")
+            self.assertTrue(fake_tokenizer.call_kwargs["truncation"])
+            self.assertEqual(in_inference, [True, False])
+
+        # Non-M2M100 tokenizer (missing get_lang_id) raises a clear RuntimeError.
+        bad_transformers = type(
+            "BadTransformers",
+            (),
+            {
+                "AutoTokenizer": type("AT", (), {"from_pretrained": classmethod(lambda cls, name, **kw: object())}),
+                "AutoModelForSeq2SeqLM": type("AM", (), {"from_pretrained": classmethod(lambda cls, name, **kw: FakeModel())}),
+            },
+        )
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": bad_transformers}):
+            with self.assertRaisesRegex(RuntimeError, "missing get_lang_id"):
+                M2M100Translator("en", "fr", model_name="custom/non-m2m", device="cpu")
+
+    def test_empty_and_same_language_short_circuit_without_subprocess(self):
+        with patch("video_translator.translator.subprocess.Popen") as popen:
+            empty_segs = [{"text": "   "}, {"text": ""}]
+            translate_segments(empty_segs, "fr", mode="m2m100")
+            self.assertEqual([s["translated_text"] for s in empty_segs], ["", ""])
+
+            same_segs = [{"text": "hello"}]
+            translate_segments(same_segs, "EN", src_lang="en", mode="argos")
+            self.assertEqual(same_segs[0]["translated_text"], "hello")
+            popen.assert_not_called()
+
+        # zh-CN -> zh-TW must NOT be treated as identical language.
+        diff_variant = [{"text": "hello"}]
+        translate_segments(diff_variant, "zh-TW", src_lang="zh-CN", mode="online")
+        self.assertEqual(diff_variant[0]["translated_text"], "zh-CN/zh-TW/hello")
+
+    def test_collect_translations_handles_relative_timestamps_and_reports_exit_code(self):
+        import json
+        import queue
+
+        events = queue.Queue()
+        events.put(json.dumps([0.0, "ready", None]))
+        events.put(json.dumps([0.05, "started", 0]))
+        events.put(json.dumps([0.10, "translated", 0, "bonjour"]))
+        self.assertEqual(_collect_translations(events, 1, timeout=1.0), ["bonjour"])
+
+        crashed = queue.Queue()
+        crashed.put(None)
+        fake_proc = type("Proc", (), {"poll": lambda self: -9})()
+        with self.assertRaisesRegex(RuntimeError, r"exit code -9"):
+            _collect_translations(crashed, 1, timeout=1.0, process=fake_proc)
 
 
 if __name__ == "__main__":

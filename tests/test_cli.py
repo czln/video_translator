@@ -148,3 +148,123 @@ class PipelineTests(unittest.TestCase):
     def test_millisecond_precision_and_carry(self):
         self.assertEqual(_format_timestamp(1.001), "00:00:01,001")
         self.assertEqual(_format_timestamp(59.9996), "00:01:00,000")
+
+    def test_replacing_source_overwrites_cached_audio_without_orphans(self):
+        self.invoke("--cache-dir", self.cache)
+        self.source.write_bytes(b"replaced video")
+        self.invoke("--cache-dir", self.cache)
+        self.assertEqual(len(list(self.cache.glob("*.audio.wav"))), 1)
+
+    def test_fail_fast_validation_before_extraction(self):
+        output_dir = self.root / "existing_dir"
+        output_dir.mkdir()
+        cases = [
+            ("--timeout", "0"),
+            ("--timeout", "-5"),
+            ("--translator-mode", "unknown-backend"),
+            ("--device", "cuda:notanumber"),
+            ("-o", output_dir),
+        ]
+        for args in cases:
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                self.invoke(*args)
+        self.extract.assert_not_called()
+        self.recognize.assert_not_called()
+
+    def test_download_only_honors_translator_mode_and_src_lang(self):
+        argv = [
+            "video-translator",
+            "--download-models",
+            "--model-cache-dir", str(self.cache),
+            "--model", "tiny",
+            "--translator-mode", "m2m100_1.2B",
+            "--src-lang", "fr",
+        ]
+        with patch.object(sys, "argv", argv), patch.object(
+            cli.ModelDownloader, "download_all_models", autospec=True, return_value=[]
+        ) as download:
+            cli.main()
+        self.assertEqual(
+            download.call_args.kwargs,
+            {
+                "save_root": str(self.cache),
+                "model_size": "tiny",
+                "specific_translation_repo": "facebook/m2m100_1.2B",
+                "alignment_languages": ["fr"],
+            },
+        )
+
+    def test_model_cache_dir_exports_env_even_on_cached_transcript(self):
+        self.invoke()
+        model_cache = self.root / "models"
+        expected_hf = os.path.join(os.path.abspath(str(model_cache)), "hugging_face")
+        with patch.dict(os.environ, {"HF_HOME": "/other/hf", "TORCH_HOME": "/other/torch"}), patch.object(
+            cli, "translate_segments", return_value=[]
+        ):
+            self.invoke("--lang", "fr", "--model-cache-dir", model_cache)
+            self.assertEqual(os.environ["HF_HOME"], expected_hf)
+            self.assertEqual(os.environ["HF_HUB_CACHE"], expected_hf)
+            self.assertEqual(os.environ["TORCH_HOME"], expected_hf)
+
+    def test_compute_type_is_forwarded_to_transcriber(self):
+        self.invoke("--compute-type", "float32")
+        self.assertEqual(self.recognize.call_args.kwargs["compute_type"], "float32")
+
+    def test_numpy_like_scalars_in_segments_serialize_cleanly(self):
+        class Scalar:
+            def __init__(self, val):
+                self.val = val
+
+            def item(self):
+                return self.val
+
+            def __float__(self):
+                return float(self.val)
+
+        self.recognize.side_effect = None
+        self.recognize.return_value = (
+            [{"text": "hi", "start": Scalar(0.0), "end": Scalar(1.25), "score": Scalar(0.95)}],
+            "cpu",
+            "en",
+        )
+        self.invoke()
+        self.invoke()
+        self.recognize.assert_called_once()
+        self.assertIn("hi", self.source.with_suffix(".srt").read_text())
+
+
+class ExtractAudioTests(unittest.TestCase):
+    def test_extract_audio_handles_missing_binary_and_non_utf8_stderr(self):
+        class FakeFfmpegError(Exception):
+            def __init__(self, stderr):
+                self.stderr = stderr
+
+        class FakeChain:
+            def __init__(self, exc):
+                self._exc = exc
+
+            def input(self, *args, **kwargs):
+                return self
+
+            def output(self, *args, **kwargs):
+                return self
+
+            def overwrite_output(self):
+                return self
+
+            def run(self, **kwargs):
+                raise self._exc
+
+        missing_mod = FakeChain(FileNotFoundError("ffmpeg"))
+        missing_mod.Error = FakeFfmpegError
+        with patch.object(cli, "ffmpeg", missing_mod), redirect_stderr(StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "ffmpeg executable not found"):
+                cli.extract_audio("in.mp4", "out.wav")
+
+        bad_utf8_mod = FakeChain(FakeFfmpegError(b"\xff\xfe invalid utf8"))
+        bad_utf8_mod.Error = FakeFfmpegError
+        stderr = StringIO()
+        with patch.object(cli, "ffmpeg", bad_utf8_mod), redirect_stderr(stderr):
+            with self.assertRaisesRegex(RuntimeError, "Failed to extract audio"):
+                cli.extract_audio("in.mp4", "out.wav")
+        self.assertIn("FFmpeg Error!", stderr.getvalue())

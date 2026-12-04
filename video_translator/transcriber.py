@@ -1,6 +1,27 @@
 import gc
 import os
+import sys
 from typing import Any, Dict, List, Optional, Tuple
+
+
+def resolve_device(device: str) -> str:
+    """Resolve 'auto' to an explicit device string and validate CUDA device indices."""
+    if device == "auto":
+        try:
+            import torch
+
+            return "cuda" if torch.cuda.is_available() else "cpu"
+        except ImportError:
+            return "cpu"
+    if device.startswith("cuda:"):
+        _, _, index = device.partition(":")
+        try:
+            parsed = int(index)
+        except ValueError as exc:
+            raise ValueError(f"Invalid CUDA device specification: {device!r}") from exc
+        if parsed < 0:
+            raise ValueError(f"Invalid CUDA device index: {device!r}")
+    return device
 
 
 class Transcriber:
@@ -13,25 +34,22 @@ class Transcriber:
     ):
         self.model_name = model_name
         self.model_cache_dir = model_cache_dir
-        if device == "auto":
-            import torch
-
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.device = device
+        self.device = resolve_device(device)
         self.compute_type = compute_type if compute_type is not None else (
-            "int8" if device == "cpu" else "float16"
+            "int8" if self.device == "cpu" else "float16"
         )
         self.whisper_dir, self.hf_dir = self._prepare_cache_dirs(model_cache_dir)
 
     def _prepare_cache_dirs(self, root_dir: Optional[str]):
         if not root_dir:
             return None, None
-        w_dir = os.path.join(root_dir, "whisper")
-        h_dir = os.path.join(root_dir, "hugging_face")
+        root = os.path.abspath(os.fspath(root_dir))
+        w_dir = os.path.join(root, "whisper")
+        h_dir = os.path.join(root, "hugging_face")
         os.makedirs(w_dir, exist_ok=True)
         os.makedirs(h_dir, exist_ok=True)
         os.environ["HF_HOME"] = h_dir
-        os.environ["TRANSFORMERS_CACHE"] = h_dir
+        os.environ["HF_HUB_CACHE"] = h_dir
         os.environ["TORCH_HOME"] = h_dir
         return w_dir, h_dir
 
@@ -97,13 +115,19 @@ class Transcriber:
 
         detected_language = result.get("language") or language
         segments = result["segments"]
-        if mode == "mixed":
-            import whisperx
+        if mode != "whisper" and segments:
+            if not detected_language:
+                print(
+                    "Skipping WhisperX alignment: speech language could not be determined.",
+                    file=sys.stderr,
+                )
+            else:
+                if mode == "mixed":
+                    import whisperx
 
-            audio = whisperx.load_audio(audio_path)
-        if mode != "whisper":
-            print("Performing alignment with WhisperX...")
-            segments = self._align_with_whisperx(audio, segments, detected_language)
+                    audio = whisperx.load_audio(audio_path)
+                print("Performing alignment with WhisperX...")
+                segments = self._align_with_whisperx(audio, segments, detected_language)
         return segments, self.device, detected_language
 
     def _align_with_whisperx(self, audio, segments, language_code):
@@ -119,7 +143,7 @@ class Transcriber:
             )
             return result["segments"]
         except Exception as e:
-            print(f"WhisperX alignment failed: {e}, returning unaligned segments.")
+            print(f"WhisperX alignment failed: {e}, returning unaligned segments.", file=sys.stderr)
             return segments
         finally:
             if model is not None:
