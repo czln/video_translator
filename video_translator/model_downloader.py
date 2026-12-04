@@ -11,30 +11,46 @@ from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+from .transcriber import DEFAULT_ASR_MODEL, resolve_openai_whisper_model
+
 # NOTE: Do not import `huggingface_hub` at module scope,
 # otherwise it may initialize before we set environment variables and
 # the HF mirror/endpoint settings may not take effect.
 
 MANIFEST_FILENAME = "model_manifest.json"
-DEFAULT_TRANSLATION_REPO = "facebook/m2m100_418M"
+DEFAULT_TRANSLATION_REPO = "tencent/HY-MT1.5-1.8B"
+
+CURATED_WHISPER_MAP = {
+    "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    "turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+}
+
+CURATED_TRANSLATION_REPOS = [
+    DEFAULT_TRANSLATION_REPO,
+    "tencent/HY-MT1.5-7B",
+    "facebook/nllb-200-distilled-600M",
+    "facebook/nllb-200-distilled-1.3B",
+    "google/translategemma-4b-it",
+    "google/translategemma-12b-it",
+    "facebook/m2m100_418M",
+    "facebook/m2m100_1.2B",
+]
 
 DEFAULT_MANIFEST = {
     "last_updated": None,
-    # Default manifest mappings
+    # Default manifest mappings (GPU-first: includes large-v3 and large-v3-turbo)
     "whisper_map": {
         "tiny": "Systran/faster-whisper-tiny",
         "base": "Systran/faster-whisper-base",
         "small": "Systran/faster-whisper-small",
         "medium": "Systran/faster-whisper-medium",
         "large-v2": "Systran/faster-whisper-large-v2",
-        # large-v3 will be discovered via update, or handled by fallback logic
+        "large-v3": "Systran/faster-whisper-large-v3",
+        **CURATED_WHISPER_MAP,
     },
-    # Additional snapshots beyond the default English model selected by WhisperX.
+    # Additional snapshots beyond the default alignment model selected by WhisperX.
     "alignment_repos": [],
-    "translation_repos": [
-        DEFAULT_TRANSLATION_REPO,
-        "facebook/m2m100_1.2B",
-    ],
+    "translation_repos": list(CURATED_TRANSLATION_REPOS),
 }
 
 
@@ -83,6 +99,8 @@ class ManifestManager:
         print("Connecting to Hugging Face API to update model list...")
 
         # 1. Set environment variables (must be done before importing HfApi)
+        os.environ["HF_HUB_OFFLINE"] = "0"
+        os.environ["TRANSFORMERS_OFFLINE"] = "0"
         if proxy:
             os.environ.update(http_proxy=proxy, https_proxy=proxy, HTTP_PROXY=proxy, HTTPS_PROXY=proxy)
         if mirror:
@@ -110,16 +128,30 @@ class ManifestManager:
         for repo in model_ids("Systran", "faster-whisper", 50):
             if repo.startswith(prefix):
                 whisper_map[repo[len(prefix):]] = repo
+        # Preserve curated turbo mappings hosted outside the Systran namespace.
+        for alias, repo in CURATED_WHISPER_MAP.items():
+            whisper_map.setdefault(alias, repo)
 
-        print("Searching for facebook/m2m100 models...")
-        discovered = {
-            repo for repo in model_ids("facebook", "m2m100", 20)
-            if "m2m100" in repo and "ggml" not in repo.lower()
-        }
+        print("Searching for translation models (HY-MT, NLLB-200, M2M100)...")
+        discovered = set()
+        for author, query, limit, needle in (
+            ("tencent", "HY-MT", 20, "hy-mt"),
+            ("facebook", "nllb-200-distilled", 20, "nllb-200"),
+            ("facebook", "m2m100", 20, "m2m100"),
+        ):
+            for repo in model_ids(author, query, limit):
+                low = repo.lower()
+                if needle in low and "ggml" not in low and "gguf" not in low:
+                    discovered.add(repo)
+
         if discovered:
-            self.data["translation_repos"] = [DEFAULT_TRANSLATION_REPO] + sorted(
-                discovered - {DEFAULT_TRANSLATION_REPO}
-            )
+            merged = list(CURATED_TRANSLATION_REPOS)
+            for repo in sorted(discovered):
+                if repo not in merged:
+                    merged.append(repo)
+            self.data["translation_repos"] = [DEFAULT_TRANSLATION_REPO] + [
+                repo for repo in merged if repo != DEFAULT_TRANSLATION_REPO
+            ]
 
         self.data["last_updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
         self.save()
@@ -133,8 +165,7 @@ class ManifestManager:
     @property
     def whisper_sizes(self) -> List[str]:
         keys = list(self.whisper_map.keys())
-        # Custom priority ordering for whisper sizes
-        priority = ["tiny", "base", "small", "medium", "large-v2", "large-v3"]
+        priority = ["tiny", "base", "small", "medium", "large-v2", "large-v3", "large-v3-turbo", "turbo"]
         res = [k for k in priority if k in keys]
         res += [k for k in keys if k not in priority]
         return res
@@ -144,8 +175,9 @@ class ManifestManager:
         repos = self.data.get("translation_repos")
         if not isinstance(repos, list):
             repos = DEFAULT_MANIFEST["translation_repos"]
-        # Older generated manifests sorted 1.2B before the runtime default.
-        return sorted(repos, key=lambda repo: repo != DEFAULT_TRANSLATION_REPO)
+        if DEFAULT_TRANSLATION_REPO in repos:
+            return [DEFAULT_TRANSLATION_REPO] + [r for r in repos if r != DEFAULT_TRANSLATION_REPO]
+        return [DEFAULT_TRANSLATION_REPO, *repos]
 
     @property
     def alignment_repos(self) -> List[str]:
@@ -169,11 +201,12 @@ class ModelDownloader:
     def download_all_models(
         self,
         save_root: str = "./model-cache",
-        model_size: str = "small",
-        include_openai_whisper: bool = True,
+        model_size: str = DEFAULT_ASR_MODEL,
+        include_openai_whisper: bool = False,
         include_faster_whisper: bool = True,
         include_alignment: bool = True,
         include_m2m100: bool = True,
+        include_translation: Optional[bool] = None,
         specific_translation_repo: Optional[str] = None,
         alignment_languages: Optional[List[str]] = None,
     ) -> List[str]:
@@ -190,6 +223,8 @@ class ModelDownloader:
         hf_dir = os.path.join(save_root, "hugging_face")
         os.makedirs(whisper_dir, exist_ok=True)
         os.makedirs(hf_dir, exist_ok=True)
+        os.environ["HF_HUB_OFFLINE"] = "0"
+        os.environ["TRANSFORMERS_OFFLINE"] = "0"
         os.environ["HF_HOME"] = hf_dir
         os.environ["HF_HUB_CACHE"] = hf_dir
         os.environ["TORCH_HOME"] = hf_dir
@@ -214,11 +249,12 @@ class ModelDownloader:
                 results.append(snapshot_download(**kwargs))
 
         if include_openai_whisper:
-            label = f"OpenAI Whisper: {model_size}"
+            openai_size = resolve_openai_whisper_model(model_size)
+            label = f"OpenAI Whisper: {openai_size}"
             with attempt(label):
                 import whisper
 
-                loaded = whisper.load_model(model_size, device="cpu", download_root=whisper_dir)
+                loaded = whisper.load_model(openai_size, device="cpu", download_root=whisper_dir)
                 del loaded
                 gc.collect()
                 results.append(label)
@@ -248,7 +284,8 @@ class ModelDownloader:
             for repo in manifest.alignment_repos:
                 download_snapshot(repo)
 
-        if include_m2m100:
+        do_translation = include_m2m100 if include_translation is None else include_translation
+        if do_translation:
             download_snapshot(specific_translation_repo or DEFAULT_TRANSLATION_REPO)
 
         if failures:
@@ -324,6 +361,8 @@ class ModelDownloader:
             return None
 
     def _download_from_hf(self, repo_id, filename, save_dir, repo_type):
+        os.environ["HF_HUB_OFFLINE"] = "0"
+        os.environ["TRANSFORMERS_OFFLINE"] = "0"
         endpoint = self.hf_mirror or os.getenv("HF_ENDPOINT", "original web site")
         print(f"Downloading from Hugging Face ({endpoint}): {repo_id}...")
 
