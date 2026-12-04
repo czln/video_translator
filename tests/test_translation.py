@@ -10,9 +10,14 @@ from unittest.mock import patch
 
 from video_translator.translator import (
     DeepGoogleTranslator,
+    HYMTTranslator,
     M2M100Translator,
+    NLLBTranslator,
+    OpenAICompatibleTranslator,
+    TranslateGemmaTranslator,
     _collect_translations,
     _normalize_lang_code,
+    resolve_hf_translation_repo,
     translate_segments,
 )
 
@@ -295,6 +300,322 @@ class TranslationTests(unittest.TestCase):
         fake_proc = type("Proc", (), {"poll": lambda self: -9})()
         with self.assertRaisesRegex(RuntimeError, r"exit code -9"):
             _collect_translations(crashed, 1, timeout=1.0, process=fake_proc)
+
+    def test_resolve_hf_translation_repo_supports_all_gpu_model_families(self):
+        cases = {
+            "hy-mt": "tencent/HY-MT1.5-1.8B",
+            "hy-mt_7b": "tencent/HY-MT1.5-7B",
+            "hy-mt2": "tencent/Hy-MT2-1.8B",
+            "translategemma": "google/translategemma-4b-it",
+            "translategemma_12b": "google/translategemma-12b-it",
+            "nllb": "facebook/nllb-200-distilled-600M",
+            "nllb_1.3b": "facebook/nllb-200-distilled-1.3B",
+            "m2m100": "facebook/m2m100_418M",
+            "online": None,
+            "llm": None,
+        }
+        for mode, expected in cases.items():
+            with self.subTest(mode=mode):
+                self.assertEqual(resolve_hf_translation_repo(mode), expected)
+
+    def test_nllb_translator_maps_languages_and_uses_gpu_bf16(self):
+        loaded_kwargs = {}
+
+        class FakeDevice:
+            def __init__(self, spec):
+                self.spec = spec
+                self.type = spec.split(":")[0]
+
+            def __str__(self):
+                return self.spec
+
+        class FakeEncoded(dict):
+            def to(self, device):
+                return self
+
+        class FakeTokenizer:
+            unk_token_id = 3
+
+            def __init__(self):
+                self.src_lang = None
+
+            def convert_tokens_to_ids(self, token):
+                return {"zho_Hant": 256201, "eng_Latn": 256047}.get(token, self.unk_token_id)
+
+            def __call__(self, text, **kwargs):
+                return FakeEncoded(input_ids=[[1, 2]])
+
+            def batch_decode(self, generated, skip_special_tokens=True):
+                return [f"nllb:{self.src_lang}->{generated}"]
+
+        class FakeModel:
+            def to(self, device):
+                return self
+
+            def eval(self):
+                pass
+
+            def generate(self, **kwargs):
+                return kwargs["forced_bos_token_id"]
+
+        fake_torch = type(
+            "FakeTorch",
+            (),
+            {
+                "device": FakeDevice,
+                "bfloat16": "bf16",
+                "float16": "fp16",
+                "cuda": type(
+                    "Cuda",
+                    (),
+                    {
+                        "is_available": staticmethod(lambda: True),
+                        "is_bf16_supported": staticmethod(lambda: True),
+                    },
+                ),
+            },
+        )
+        fake_transformers = type(
+            "FakeTransformers",
+            (),
+            {
+                "AutoTokenizer": type("AT", (), {"from_pretrained": classmethod(lambda cls, name, **kw: FakeTokenizer())}),
+                "AutoModelForSeq2SeqLM": type(
+                    "AM",
+                    (),
+                    {
+                        "from_pretrained": classmethod(
+                            lambda cls, name, **kw: (loaded_kwargs.update(kw) or FakeModel())
+                        )
+                    },
+                ),
+            },
+        )
+
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_transformers}):
+            translator = NLLBTranslator("en", "zh-TW", device="cuda:0")
+            self.assertEqual(loaded_kwargs.get("torch_dtype"), "bf16")
+            self.assertEqual(translator.translate("hello"), "nllb:eng_Latn->256201")
+            with self.assertRaisesRegex(RuntimeError, "Unsupported NLLB-200 language code"):
+                NLLBTranslator("xx-unknown", "zh", device="cpu")
+
+    def test_hymt_translator_uses_official_context_prompt_and_slices_output(self):
+        seen_prompts = []
+
+        class FakeDevice:
+            def __init__(self, spec):
+                self.spec = spec
+                self.type = spec.split(":")[0]
+
+        class FakeEncoded(dict):
+            def to(self, device):
+                return self
+
+        class FakeTokenizer:
+            pad_token_id = None
+            eos_token_id = 2
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+                seen_prompts.append(messages[0]["content"])
+                return f"<chat>{messages[0]['content']}</chat>"
+
+            def __call__(self, text, **kwargs):
+                return FakeEncoded(input_ids=[[10, 11, 12]])
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "译文:" + ",".join(map(str, token_ids))
+
+        class FakeModel:
+            def to(self, device):
+                return self
+
+            def eval(self):
+                pass
+
+            def generate(self, **kwargs):
+                return [[10, 11, 12, 99, 100]]
+
+        fake_torch = type(
+            "FakeTorch",
+            (),
+            {
+                "device": FakeDevice,
+                "float16": "fp16",
+                "cuda": type(
+                    "Cuda",
+                    (),
+                    {
+                        "is_available": staticmethod(lambda: True),
+                        "is_bf16_supported": staticmethod(lambda: False),
+                    },
+                ),
+            },
+        )
+        fake_transformers = type(
+            "FakeTransformers",
+            (),
+            {
+                "AutoTokenizer": type("AT", (), {"from_pretrained": classmethod(lambda cls, name, **kw: FakeTokenizer())}),
+                "AutoModelForCausalLM": type("AM", (), {"from_pretrained": classmethod(lambda cls, name, **kw: FakeModel())}),
+            },
+        )
+
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_transformers}):
+            translator = HYMTTranslator("en", "zh", device="cuda")
+            self.assertEqual(translator.dtype, "fp16")
+            self.assertEqual(translator.translate("Hello"), "译文:99,100")
+            self.assertEqual(translator.translate_with_context("He agreed.", context=["John called."]), "译文:99,100")
+        self.assertIn("将以下文本翻译为中文", seen_prompts[0])
+        self.assertIn("John called.", seen_prompts[1])
+        self.assertIn("参考上面的信息", seen_prompts[1])
+
+    def test_translategemma_uses_official_messages_and_handles_gated_error(self):
+        captured = {}
+
+        class FakeDevice:
+            def __init__(self, spec):
+                self.spec = spec
+                self.type = spec.split(":")[0]
+
+        class FakeEncoded(dict):
+            def to(self, device):
+                return self
+
+        class FakeProcessor:
+            def apply_chat_template(self, messages, **kwargs):
+                captured["messages"] = messages
+                return FakeEncoded(input_ids=[[1, 2]])
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "Hallo Welt"
+
+        class FakeModel:
+            def to(self, device):
+                return self
+
+            def eval(self):
+                pass
+
+            def generate(self, **kwargs):
+                return [[1, 2, 42, 43]]
+
+        fake_torch = type(
+            "FakeTorch",
+            (),
+            {"device": FakeDevice, "cuda": type("Cuda", (), {"is_available": staticmethod(lambda: False)})},
+        )
+        fake_transformers = type(
+            "FakeTransformers",
+            (),
+            {
+                "AutoProcessor": type("AP", (), {"from_pretrained": classmethod(lambda cls, name, **kw: FakeProcessor())}),
+                "AutoModelForImageTextToText": type("AM", (), {"from_pretrained": classmethod(lambda cls, name, **kw: FakeModel())}),
+            },
+        )
+
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_transformers}):
+            translator = TranslateGemmaTranslator("en", "de_de", device="cpu")
+            self.assertEqual(translator.translate("Hello world"), "Hallo Welt")
+        entry = captured["messages"][0]["content"][0]
+        self.assertEqual(entry["source_lang_code"], "en")
+        self.assertEqual(entry["target_lang_code"], "de-DE")
+        self.assertEqual(entry["text"], "Hello world")
+
+        gated_transformers = type(
+            "GatedTransformers",
+            (),
+            {
+                "AutoProcessor": type(
+                    "AP",
+                    (),
+                    {"from_pretrained": classmethod(lambda cls, name, **kw: (_ for _ in ()).throw(OSError("403 gated repo")))},
+                ),
+                "AutoModelForImageTextToText": object,
+            },
+        )
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": gated_transformers}):
+            with self.assertRaisesRegex(RuntimeError, "gated model"):
+                TranslateGemmaTranslator("en", "de", device="cpu")
+
+    def test_openai_compatible_translator_sends_context_and_retries_429(self):
+        calls = []
+
+        class FakeResponse:
+            def __init__(self, status_code, body):
+                self.status_code = status_code
+                self._body = body
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise OSError(f"HTTP {self.status_code}")
+
+            def json(self):
+                return self._body
+
+        def fake_post(url, json, headers, proxies, timeout):
+            calls.append((url, json, headers))
+            if len(calls) == 1:
+                return FakeResponse(429, {})
+            return FakeResponse(200, {"choices": [{"message": {"content": "你好世界"}}]})
+
+        with patch.dict(sys.modules, {"requests": type("R", (), {"post": staticmethod(fake_post)})}), \
+             patch("video_translator.translator.time.sleep"):
+            translator = OpenAICompatibleTranslator(
+                "en", "zh", api_base="http://127.0.0.1:11434/v1/", model="translategemma:4b", api_key="secret"
+            )
+            result = translator.translate_with_context("Hello world", context=["Opening scene."])
+        self.assertEqual(result, "你好世界")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], "http://127.0.0.1:11434/v1/chat/completions")
+        self.assertEqual(calls[0][2]["Authorization"], "Bearer secret")
+        self.assertIn("Opening scene.", calls[0][1]["messages"][1]["content"])
+
+    def test_subprocess_passes_context_window_to_hymt_translator(self):
+        self.write_module("torch.py", """
+            class _Cuda:
+                @staticmethod
+                def is_available():
+                    return False
+            cuda = _Cuda()
+            device = str
+        """)
+        self.write_module("transformers.py", """
+            class _Encoded(dict):
+                def to(self, device):
+                    return self
+
+            class _Tok:
+                pad_token_id = 0
+                eos_token_id = 2
+
+                def __call__(self, text, **kwargs):
+                    self._last = text
+                    return _Encoded(input_ids=[[1]])
+
+                def decode(self, ids, skip_special_tokens=True):
+                    return 'HAS_CTX' if ('参考上面的信息' in self._last and 'Line one' in self._last) else 'NO_CTX'
+
+            class _Model:
+                def to(self, device):
+                    return self
+                def eval(self):
+                    pass
+                def generate(self, **kwargs):
+                    return [[1, 9]]
+
+            class AutoTokenizer:
+                @classmethod
+                def from_pretrained(cls, model_name, **kwargs):
+                    return _Tok()
+
+            class AutoModelForCausalLM:
+                @classmethod
+                def from_pretrained(cls, model_name, **kwargs):
+                    return _Model()
+        """)
+        segs = [{"text": "Line one"}, {"text": "Line two"}]
+        translate_segments(segs, "zh", src_lang="en", mode="hy-mt", context_window=2)
+        self.assertEqual([s["translated_text"] for s in segs], ["NO_CTX", "HAS_CTX"])
 
 
 if __name__ == "__main__":

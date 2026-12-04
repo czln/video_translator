@@ -50,9 +50,10 @@ class TestTranscriber(unittest.TestCase):
         segments = self.module.Transcriber(device="cuda:2").transcribe("audio.wav")
         self.assertEqual(segments, self.aligned)
         args, options = self.whisperx.load_model.call_args
-        self.assertEqual(args[:2], ("small", "cuda"))
+        self.assertEqual(args[:2], ("large-v3-turbo", "cuda"))
         self.assertEqual(options["device_index"], 2)
         self.assertEqual(options["compute_type"], "float16")
+        self.assertEqual(self.asr.transcribe.call_args.kwargs["batch_size"], 16)
         self.assertEqual(self.whisperx.load_align_model.call_args.kwargs["device"], "cuda:2")
         self.assertEqual(self.whisperx.align.call_args.args[4], "cuda:2")
 
@@ -147,3 +148,17 @@ class TestTranscriber(unittest.TestCase):
             self.assertEqual(os.environ["HF_HOME"], expected)
             self.assertEqual(os.environ["HF_HUB_CACHE"], expected)
             self.assertEqual(os.environ["TORCH_HOME"], expected)
+
+    def test_large_v3_turbo_maps_to_turbo_for_openai_whisper_and_adapts_cpu_batch_size(self):
+        self.module.transcribe("audio.wav", model_name="large-v3-turbo", device="cpu", mode="whisper")
+        self.assertEqual(self.whisper.load_model.call_args.args[0], "turbo")
+
+        self.module.transcribe("audio.wav", model_name="large-v3-turbo", device="cpu", mode="whisperx")
+        self.assertEqual(self.whisperx.load_model.call_args.args[0], "large-v3-turbo")
+        self.assertEqual(self.asr.transcribe.call_args.kwargs["batch_size"], 4)
+
+        self.module.transcribe("audio.wav", device="cpu", mode="whisperx", batch_size=8)
+        self.assertEqual(self.asr.transcribe.call_args.kwargs["batch_size"], 8)
+
+        with self.assertRaises(ValueError):
+            self.module.Transcriber(device="cpu", batch_size=0)

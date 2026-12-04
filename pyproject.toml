@@ -11,18 +11,22 @@ license = { file = "LICENSE" }
 requires-python = ">=3.9"
 dependencies = [
     "whisperx>=3.7.4",
-    "faster-whisper>=1.0.0",
+    "faster-whisper>=1.1.1",
     "openai-whisper>=20230314",
     "deep-translator>=1.8.1",
-    "transformers>=4.30.0",
-    "huggingface-hub>=0.16.4",
+    "transformers>=4.49.0",
+    "accelerate>=0.30.0",
+    "huggingface-hub>=0.23.0",
     "sentencepiece>=0.1.97",
     "argostranslate>=1.8.0",
     "requests>=2.28.0",
     "tqdm>=4.65.0",
-    "safetensors>=0.3.0",
+    "safetensors>=0.4.0",
     "ffmpeg-python>=0.2.0",
 ]
+
+[project.optional-dependencies]
+fast = ["numba"]
 
 [project.scripts]
 video-translator = "video_translator.cli:main"

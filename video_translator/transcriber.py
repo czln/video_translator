@@ -4,6 +4,17 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 
+DEFAULT_ASR_MODEL = "large-v3-turbo"
+OPENAI_WHISPER_MODEL_ALIASES = {
+    "large-v3-turbo": "turbo",
+}
+
+
+def resolve_openai_whisper_model(model_name: str) -> str:
+    """Map Faster-Whisper model aliases to names accepted by openai-whisper."""
+    return OPENAI_WHISPER_MODEL_ALIASES.get(model_name, model_name)
+
+
 def resolve_device(device: str) -> str:
     """Resolve 'auto' to an explicit device string and validate CUDA device indices."""
     if device == "auto":
@@ -27,16 +38,22 @@ def resolve_device(device: str) -> str:
 class Transcriber:
     def __init__(
         self,
-        model_name: str = "small",
+        model_name: str = DEFAULT_ASR_MODEL,
         device: str = "auto",
         model_cache_dir: Optional[str] = None,
         compute_type: Optional[str] = None,
+        batch_size: Optional[int] = None,
     ):
         self.model_name = model_name
         self.model_cache_dir = model_cache_dir
         self.device = resolve_device(device)
         self.compute_type = compute_type if compute_type is not None else (
             "int8" if self.device == "cpu" else "float16"
+        )
+        if batch_size is not None and batch_size <= 0:
+            raise ValueError("batch_size must be a positive integer")
+        self.batch_size = batch_size if batch_size is not None else (
+            4 if self.device == "cpu" else 16
         )
         self.whisper_dir, self.hf_dir = self._prepare_cache_dirs(model_cache_dir)
 
@@ -92,15 +109,16 @@ class Transcriber:
                     compute_type=self.compute_type,
                     download_root=self.hf_dir,
                 )
-            options = {"batch_size": 16}
+            options = {"batch_size": self.batch_size}
         elif mode in ("whisper", "mixed"):
-            print(f"Running transcription with OpenAI Whisper ({self.model_name})...")
+            openai_model_name = resolve_openai_whisper_model(self.model_name)
+            print(f"Running transcription with OpenAI Whisper ({openai_model_name})...")
             audio = audio_path
             if model is None:
                 import whisper
 
                 model = whisper.load_model(
-                    self.model_name, device=self.device, download_root=self.whisper_dir
+                    openai_model_name, device=self.device, download_root=self.whisper_dir
                 )
             options = {"verbose": False}
         else:
@@ -153,32 +171,46 @@ class Transcriber:
 
 def transcribe_with_language(
     audio_path: str,
-    model_name: str = "small",
+    model_name: str = DEFAULT_ASR_MODEL,
     language: Optional[str] = None,
     device: str = "auto",
     model_cache_dir: Optional[str] = None,
     compute_type: Optional[str] = None,
-    mode: str = "mixed",
+    mode: str = "whisperx",
     external_model: Optional[Any] = None,
+    batch_size: Optional[int] = None,
 ) -> Tuple[List[Dict], str, Optional[str]]:
     """Return subtitle segments, the resolved device, and the recognition language."""
     transcriber = Transcriber(
-        model_name=model_name, device=device, model_cache_dir=model_cache_dir, compute_type=compute_type
+        model_name=model_name,
+        device=device,
+        model_cache_dir=model_cache_dir,
+        compute_type=compute_type,
+        batch_size=batch_size,
     )
     return transcriber.transcribe_with_language(audio_path, mode, language, external_model)
 
 
 def transcribe(
     audio_path: str,
-    model_name: str = "small",
+    model_name: str = DEFAULT_ASR_MODEL,
     language: Optional[str] = None,
     device: str = "auto",
     model_cache_dir: Optional[str] = None,
     compute_type: Optional[str] = None,
-    mode: str = "mixed",
+    mode: str = "whisperx",
     external_model: Optional[Any] = None,
+    batch_size: Optional[int] = None,
 ) -> Tuple[List[Dict], str]:
     segments, used_device, _ = transcribe_with_language(
-        audio_path, model_name, language, device, model_cache_dir, compute_type, mode, external_model
+        audio_path,
+        model_name,
+        language,
+        device,
+        model_cache_dir,
+        compute_type,
+        mode,
+        external_model,
+        batch_size=batch_size,
     )
     return segments, used_device

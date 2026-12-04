@@ -59,9 +59,14 @@ class PrefetchTests(unittest.TestCase):
         }
         with TemporaryDirectory() as root, patch.dict(sys.modules, modules):
             with self.assertRaises(RuntimeError) as failure:
-                ModelDownloader().download_all_models(root)
-            for message in ["Whisper failure", "align failure", "Systran/faster-whisper-small",
-                            "facebook/m2m100_418M", "Hub failure"]:
+                ModelDownloader().download_all_models(root, include_openai_whisper=True)
+            for message in [
+                "Whisper failure",
+                "align failure",
+                "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+                "tencent/HY-MT1.5-1.8B",
+                "Hub failure",
+            ]:
                 self.assertIn(message, str(failure.exception))
 
     def test_default_alignment_uses_runtime_loader_and_snapshots_share_cache(self):
@@ -78,10 +83,11 @@ class PrefetchTests(unittest.TestCase):
         }
         with TemporaryDirectory() as root, patch.dict(sys.modules, modules):
             cache = os.path.join(root, "hugging_face")
-            ModelDownloader().download_all_models(root, include_openai_whisper=False)
+            ModelDownloader().download_all_models(root)
             align.assert_called_once_with(language_code="en", device="cpu", model_dir=cache)
             self.assertEqual(downloads, [
-                ("Systran/faster-whisper-small", cache), ("facebook/m2m100_418M", cache),
+                ("mobiuslabsgmbh/faster-whisper-large-v3-turbo", cache),
+                ("tencent/HY-MT1.5-1.8B", cache),
             ])
 
     def test_unlisted_whisper_alias_uses_runtime_resolution(self):
@@ -95,24 +101,33 @@ class PrefetchTests(unittest.TestCase):
             self.assertEqual(results, ["cached"])
 
     def test_existing_and_refreshed_manifests_keep_runtime_translation_default(self):
-        small, large = "facebook/m2m100_418M", "facebook/m2m100_1.2B"
+        default_repo = "tencent/HY-MT1.5-1.8B"
+        other_repo = "facebook/nllb-200-distilled-1.3B"
         api = Mock()
-        api.list_models.side_effect = [[], [SimpleNamespace(id=r, modelId=r) for r in (large, small)]]
+        api.list_models.side_effect = [
+            [SimpleNamespace(id="Systran/faster-whisper-large-v3", modelId="Systran/faster-whisper-large-v3")],
+            [SimpleNamespace(id="tencent/HY-MT1.5-7B", modelId="tencent/HY-MT1.5-7B"),
+             SimpleNamespace(id=default_repo, modelId=default_repo)],
+            [SimpleNamespace(id=other_repo, modelId=other_repo)],
+            [],
+        ]
         hub = SimpleNamespace(HfApi=lambda: api, snapshot_download=Mock(return_value="cached"))
         with TemporaryDirectory() as root, patch.dict(sys.modules, {"huggingface_hub": hub}):
             path = Path(root, "model_manifest.json")
-            path.write_text(json.dumps({"whisper_map": {}, "translation_repos": [large, small]}))
+            path.write_text(json.dumps({"whisper_map": {}, "translation_repos": [other_repo, default_repo]}))
             for refreshed in [False, True]:
                 with self.subTest(refreshed=refreshed):
                     manifest = ManifestManager(root)
                     if refreshed:
                         manifest.update_from_network()
                         manifest = ManifestManager(root)
-                    self.assertEqual(manifest.translation_repos[0], small)
+                        self.assertIn("large-v3-turbo", manifest.whisper_map)
+                        self.assertIn("large-v3", manifest.whisper_map)
+                    self.assertEqual(manifest.translation_repos[0], default_repo)
                     ModelDownloader().download_all_models(
                         root, include_openai_whisper=False, include_faster_whisper=False, include_alignment=False,
                     )
-                    self.assertEqual(hub.snapshot_download.call_args.kwargs["repo_id"], small)
+                    self.assertEqual(hub.snapshot_download.call_args.kwargs["repo_id"], default_repo)
 
     def test_update_propagates_manifest_write_failure(self):
         hub = SimpleNamespace(HfApi=lambda: SimpleNamespace(list_models=lambda **kwargs: []))
@@ -141,6 +156,8 @@ class PrefetchTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("Last Updated: Never", result.stdout)
             self.assertNotIn("Last Updated: None", result.stdout)
+            self.assertIn("large-v3-turbo", result.stdout)
+            self.assertIn("tencent/HY-MT1.5-1.8B", result.stdout)
 
     def test_non_dict_manifest_falls_back_to_default(self):
         with TemporaryDirectory() as root:
@@ -170,8 +187,8 @@ class PrefetchTests(unittest.TestCase):
             expected_hf = os.path.join(os.path.abspath(root), "hugging_face")
             align.assert_called_once_with(language_code="fr", device="cpu", model_dir=expected_hf)
             self.assertEqual(endpoints, [
-                ("Systran/faster-whisper-small", "https://mirror.example.test"),
-                ("facebook/m2m100_418M", "https://mirror.example.test"),
+                ("mobiuslabsgmbh/faster-whisper-large-v3-turbo", "https://mirror.example.test"),
+                ("tencent/HY-MT1.5-1.8B", "https://mirror.example.test"),
             ])
             self.assertEqual(os.environ["HF_HOME"], expected_hf)
             self.assertEqual(os.environ["HF_HUB_CACHE"], expected_hf)

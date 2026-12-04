@@ -9,6 +9,7 @@ import argparse
 import os
 
 from .model_downloader import ManifestManager, ModelDownloader
+from .transcriber import DEFAULT_ASR_MODEL
 
 
 def ask_yes_no(prompt: str, default: bool = True) -> bool:
@@ -81,12 +82,14 @@ def main():
     # --- INTERACTIVE MODE ---
     print(f"\nInteractive prefetch (Manifest: {manifest.data.get('last_updated') or 'Default'})")
 
-    sizes = manifest.whisper_sizes or ["small"]
-    def_size = "small" if "small" in sizes else sizes[0]
+    sizes = manifest.whisper_sizes or [DEFAULT_ASR_MODEL]
+    def_size = DEFAULT_ASR_MODEL if DEFAULT_ASR_MODEL in sizes else (
+        "small" if "small" in sizes else sizes[0]
+    )
     model_size = ask_choice_from_list("Choose Whisper Size:", sizes, default=def_size)
 
-    do_openai = ask_yes_no(f"Download OpenAI Whisper ({model_size})?", default=True)
     do_faster = ask_yes_no(f"Download Faster-Whisper ({model_size})?", default=True)
+    do_openai = ask_yes_no(f"Download OpenAI Whisper ({model_size}, only needed for whisper/mixed)?", default=False)
     do_align = ask_yes_no("Download Alignment models?", default=True)
 
     trans_repos = manifest.translation_repos
@@ -117,7 +120,7 @@ def main():
         include_openai_whisper=do_openai,
         include_faster_whisper=do_faster,
         include_alignment=do_align,
-        include_m2m100=do_trans,
+        include_translation=do_trans,
         specific_translation_repo=chosen_trans_repo,
     )
     print("\nDone.")

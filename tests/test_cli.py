@@ -96,8 +96,17 @@ class PipelineTests(unittest.TestCase):
         self.recognize.side_effect = None
         self.recognize.return_value = ([{"text": "中文", "start": 0, "end": 1}], "cpu", "zh")
         with patch.object(cli, "translate_segments", return_value=[]) as translate:
-            self.invoke("--lang", "fr")
+            self.invoke("--lang", "fr", "--translator-mode", "online")
         self.assertIsNone(translate.call_args.kwargs["src_lang"])
+
+    def test_default_gpu_pipeline_uses_large_v3_turbo_whisperx_and_hymt(self):
+        with patch.object(cli, "translate_segments", return_value=[]) as translate:
+            self.invoke("--lang", "zh")
+        self.assertEqual(self.recognize.call_args.kwargs["model_name"], "large-v3-turbo")
+        self.assertEqual(self.recognize.call_args.kwargs["mode"], "whisperx")
+        self.assertEqual(translate.call_args.kwargs["mode"], "hy-mt")
+        self.assertEqual(translate.call_args.kwargs["src_lang"], "en")
+        self.assertEqual(translate.call_args.kwargs["context_window"], 3)
 
     def test_cached_detected_language_reaches_offline_translation(self):
         self.invoke()
@@ -161,15 +170,58 @@ class PipelineTests(unittest.TestCase):
         cases = [
             ("--timeout", "0"),
             ("--timeout", "-5"),
+            ("--batch-size", "0"),
+            ("--context-window", "-1"),
             ("--translator-mode", "unknown-backend"),
             ("--device", "cuda:notanumber"),
             ("-o", output_dir),
+            ("--lang", "zh", "--translator-mode", "llm"),
         ]
-        for args in cases:
-            with self.subTest(args=args), self.assertRaises(SystemExit):
-                self.invoke(*args)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OPENAI_MODEL", None)
+            for args in cases:
+                with self.subTest(args=args), self.assertRaises(SystemExit):
+                    self.invoke(*args)
         self.extract.assert_not_called()
         self.recognize.assert_not_called()
+
+    def test_batch_size_and_llm_options_are_forwarded(self):
+        with patch.object(cli, "translate_segments", return_value=[]) as translate:
+            self.invoke(
+                "--batch-size", "8",
+                "--lang", "zh",
+                "--translator-mode", "llm",
+                "--llm-model", "translategemma:4b",
+                "--llm-api-base", "http://127.0.0.1:8000/v1",
+                "--context-window", "5",
+            )
+        self.assertEqual(self.recognize.call_args.kwargs["batch_size"], 8)
+        self.assertEqual(translate.call_args.kwargs["mode"], "llm")
+        self.assertEqual(translate.call_args.kwargs["llm_model"], "translategemma:4b")
+        self.assertEqual(translate.call_args.kwargs["llm_api_base"], "http://127.0.0.1:8000/v1")
+        self.assertEqual(translate.call_args.kwargs["context_window"], 5)
+
+    def test_download_only_with_mixed_transcriber_includes_openai_whisper(self):
+        argv = [
+            "video-translator",
+            "--download-models",
+            "--model-cache-dir", str(self.cache),
+            "--transcriber", "mixed",
+            "--translator-mode", "nllb_1.3b",
+        ]
+        with patch.object(sys, "argv", argv), patch.object(
+            cli.ModelDownloader, "download_all_models", autospec=True, return_value=[]
+        ) as download:
+            cli.main()
+        self.assertEqual(
+            download.call_args.kwargs,
+            {
+                "save_root": str(self.cache),
+                "model_size": "large-v3-turbo",
+                "include_openai_whisper": True,
+                "specific_translation_repo": "facebook/nllb-200-distilled-1.3B",
+            },
+        )
 
     def test_download_only_honors_translator_mode_and_src_lang(self):
         argv = [

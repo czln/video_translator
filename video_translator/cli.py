@@ -8,10 +8,15 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .model_downloader import ModelDownloader
+from .model_downloader import DEFAULT_TRANSLATION_REPO, ModelDownloader
 from .srt import write_srt
-from .transcriber import resolve_device, transcribe_with_language
-from .translator import resolve_m2m100_repo, translate_segments, validate_translator_mode
+from .transcriber import DEFAULT_ASR_MODEL, resolve_device, transcribe_with_language
+from .translator import (
+    DEFAULT_TRANSLATION_MODE,
+    resolve_hf_translation_repo,
+    translate_segments,
+    validate_translator_mode,
+)
 
 # Try importing ffmpeg-python, handle case where user hasn't installed it
 try:
@@ -155,38 +160,72 @@ def extract_audio(video_path: str, out_audio_path: str) -> None:
 def main():
     parser = argparse.ArgumentParser(prog="video-translator")
     parser.add_argument("input", nargs="?", help="Input video file")
-    parser.add_argument("--model", "-m", default="small", help="Whisper model name (tiny, base, small, medium, large)")
+    parser.add_argument(
+        "--model",
+        "-m",
+        default=DEFAULT_ASR_MODEL,
+        help=f"Whisper model name (e.g. large-v3-turbo, large-v3, medium, small, tiny; default '{DEFAULT_ASR_MODEL}')",
+    )
     parser.add_argument(
         "--transcriber",
         choices=["whisper", "whisperx", "mixed"],
-        default="mixed",
-        help="Transcriber backend to use: 'whisper', 'whisperx', or 'mixed' (default 'mixed')",
+        default="whisperx",
+        help="Transcriber backend: 'whisperx' (default, GPU-optimized Faster-Whisper + alignment), 'mixed', or 'whisper'",
     )
     parser.add_argument(
         "--compute-type",
         default=None,
-        help="Compute type for WhisperX/Faster-Whisper (e.g., int8, float16, float32, int8_float16).",
+        help="Compute type for WhisperX/Faster-Whisper (e.g., float16, int8_float16, float32, int8).",
     )
-    parser.add_argument("--lang", "-l", default=None, help="Target language code (e.g., fr, es). If omitted, only transcribe.")
-    parser.add_argument("--src-lang", default=None, help="Source/speech language code (e.g., en, fr). If omitted Whisper will attempt to detect language.")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Batch size for WhisperX transcription (default: 16 on CUDA, 4 on CPU).",
+    )
+    parser.add_argument("--lang", "-l", default=None, help="Target language code (e.g., zh, en, fr, ja). If omitted, only transcribe.")
+    parser.add_argument("--src-lang", default=None, help="Source/speech language code (e.g., en, zh). If omitted Whisper will attempt to detect language.")
 
     parser.add_argument(
         "--translator-mode",
-        default="online",
+        default=DEFAULT_TRANSLATION_MODE,
         help=(
-            "Translation backend: 'online' (google), 'offline' (argos), 'm2m100' (418M), "
-            "'m2m100_418M', 'm2m100_1.2B', or 'model:<repo_id>' (M2M100-compatible repo)."
+            "Translation backend: 'hy-mt' (default, tencent/HY-MT1.5-1.8B), 'hy-mt_7b', 'hy-mt2', "
+            "'translategemma' (4b, gated), 'translategemma_12b', 'nllb' (600M), 'nllb_1.3b', "
+            "'m2m100', 'm2m100_1.2B', 'llm' (OpenAI-compatible Ollama/vLLM/API), "
+            "'online' (Google), 'offline' (Argos), or 'model:<repo_id>'."
         ),
+    )
+    parser.add_argument(
+        "--context-window",
+        type=int,
+        default=3,
+        help="Number of preceding subtitle lines provided as context for context-aware translators (hy-mt, llm; default 3).",
+    )
+    parser.add_argument(
+        "--llm-api-base",
+        default=None,
+        help="OpenAI-compatible API base URL for --translator-mode llm (default OPENAI_BASE_URL or http://127.0.0.1:11434/v1).",
+    )
+    parser.add_argument(
+        "--llm-model",
+        default=None,
+        help="Model name for --translator-mode llm (or OPENAI_MODEL env var, e.g. 'translategemma:4b').",
+    )
+    parser.add_argument(
+        "--llm-api-key",
+        default=None,
+        help="API key for --translator-mode llm (or OPENAI_API_KEY env var).",
     )
 
     parser.add_argument("--proxy", default=None, help="HTTP(S) proxy URL for model downloads and translation requests (e.g. http://127.0.0.1:8080).")
-    parser.add_argument("--timeout", type=float, default=10.0, help="Per-segment translation timeout in seconds (default 10.0).")
-    parser.add_argument("--device", default="auto", help="Device to run Whisper on: 'auto' (default), 'cpu', or 'cuda[:<idx>]' (e.g. 'cuda:0').")
+    parser.add_argument("--timeout", type=float, default=30.0, help="Per-segment translation timeout in seconds (default 30.0).")
+    parser.add_argument("--device", default="auto", help="Device for ASR and local translation: 'auto' (default), 'cpu', or 'cuda[:<idx>]' (e.g. 'cuda:0').")
     parser.add_argument("--cache-dir", default=None, help="Directory to store transcript/translation cache files. If omitted caches are stored next to the source video.")
     parser.add_argument("--model-cache-dir", default=None, help="Directory where Hugging Face/Whisper models will be downloaded/cached.")
     parser.add_argument("--hf-mirror", default=None, help="Hugging Face mirror endpoint to use (sets HF_ENDPOINT). e.g. https://hf-mirror.example.com")
-    parser.add_argument("--download-models", action="store_true", help="Prefetch common Whisper and Hugging Face models to the model cache and exit.")
-    parser.add_argument("--auto-install-argos", action="store_true", help="When using offline translator, automatically download and install Argos Translate language package if available.")
+    parser.add_argument("--download-models", action="store_true", help="Prefetch selected ASR, alignment, and translation models to the model cache and exit.")
+    parser.add_argument("--auto-install-argos", action="store_true", help="When using offline (Argos) translator, automatically download and install the Argos language package if available.")
     parser.add_argument("--output", "-o", default=None, help="Output SRT path")
     parser.add_argument("--force", action="store_true", help="Force re-transcribe and re-translate, ignoring caches")
     args = parser.parse_args()
@@ -199,6 +238,12 @@ def main():
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be a positive, finite number of seconds")
 
+    if args.batch_size is not None and args.batch_size <= 0:
+        parser.error("--batch-size must be a positive integer")
+
+    if args.context_window < 0:
+        parser.error("--context-window must be a non-negative integer")
+
     if args.hf_mirror:
         args.hf_mirror = args.hf_mirror.rstrip("/")
         os.environ["HF_ENDPOINT"] = args.hf_mirror
@@ -207,8 +252,13 @@ def main():
         downloader = ModelDownloader(proxy=args.proxy, hf_mirror=args.hf_mirror)
         root = os.path.abspath(args.model_cache_dir or "./model-cache")
         download_kwargs = {"save_root": root, "model_size": args.model}
-        specific_repo = resolve_m2m100_repo(args.translator_mode)
-        if specific_repo is not None:
+        if args.transcriber in ("whisper", "mixed"):
+            download_kwargs["include_openai_whisper"] = True
+        if args.transcriber == "whisper":
+            download_kwargs["include_faster_whisper"] = False
+            download_kwargs["include_alignment"] = False
+        specific_repo = resolve_hf_translation_repo(args.translator_mode)
+        if specific_repo is not None and specific_repo != DEFAULT_TRANSLATION_REPO:
             download_kwargs["specific_translation_repo"] = specific_repo
         if args.src_lang:
             download_kwargs["alignment_languages"] = [args.src_lang]
@@ -225,6 +275,10 @@ def main():
     input_path = Path(args.input)
     if not input_path.is_file():
         parser.error(f"Input file does not exist: {input_path}")
+
+    mode_key = args.translator_mode.strip().lower()
+    if args.lang and mode_key in ("llm", "openai") and not (args.llm_model or os.getenv("OPENAI_MODEL")):
+        parser.error("--llm-model (or OPENAI_MODEL env var) is required when using --translator-mode llm")
 
     suffix = f".{args.lang}.srt" if args.lang else ".srt"
     out_srt = Path(args.output) if args.output else input_path.with_suffix(suffix)
@@ -265,6 +319,8 @@ def main():
             )
             if args.compute_type is not None:
                 transcribe_kwargs["compute_type"] = args.compute_type
+            if args.batch_size is not None:
+                transcribe_kwargs["batch_size"] = args.batch_size
             segments, device, detected = transcribe_with_language(audio, **transcribe_kwargs)
         print(f"Using device: {device}")
         _save_cache(transcript_path, source, segments=segments, language=detected)
@@ -275,12 +331,17 @@ def main():
 
     if args.lang:
         language = args.src_lang
-        if language is None and args.translator_mode.lower() not in ("online", "google"):
+        if language is None and mode_key not in ("online", "google"):
             language = detected
-        translation_path = _cache_path(
-            cache_parent, input_path, "translated", *asr_key,
-            language, args.translator_mode, args.lang,
-        )
+        translation_key = [*asr_key, language, args.translator_mode, args.lang]
+        if args.context_window != 3:
+            translation_key.append(f"ctx:{args.context_window}")
+        if mode_key in ("llm", "openai"):
+            translation_key.extend([
+                args.llm_model or os.getenv("OPENAI_MODEL"),
+                args.llm_api_base or os.getenv("OPENAI_BASE_URL"),
+            ])
+        translation_path = _cache_path(cache_parent, input_path, "translated", *translation_key)
         # A forced transcription can change the wording or timing for the same source.
         cues = [(seg.get("start"), seg.get("end"), seg.get("text")) for seg in segments]
         transcript_digest = hashlib.sha256(
@@ -289,12 +350,24 @@ def main():
         translation = None if args.force else _load_cache(translation_path, source)
         if translation is None or translation.get("transcript_digest") != transcript_digest:
             print(f"Translating to {args.lang}...")
-            try:
-                segments = translate_segments(
-                    segments, args.lang, mode=args.translator_mode, proxy=args.proxy,
-                    timeout=args.timeout, src_lang=language, auto_install=args.auto_install_argos,
-                    device=args.device, model_cache_dir=args.model_cache_dir,
+            translate_kwargs = dict(
+                mode=args.translator_mode,
+                proxy=args.proxy,
+                timeout=args.timeout,
+                src_lang=language,
+                auto_install=args.auto_install_argos,
+                device=args.device,
+                model_cache_dir=args.model_cache_dir,
+                context_window=args.context_window,
+            )
+            if mode_key in ("llm", "openai"):
+                translate_kwargs.update(
+                    llm_api_base=args.llm_api_base,
+                    llm_model=args.llm_model,
+                    llm_api_key=args.llm_api_key,
                 )
+            try:
+                segments = translate_segments(segments, args.lang, **translate_kwargs)
             except RuntimeError as exc:
                 parser.exit(1, f"Error during translation: {exc}\n")
             _save_cache(translation_path, source, segments=segments, transcript_digest=transcript_digest)
