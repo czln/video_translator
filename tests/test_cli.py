@@ -100,13 +100,26 @@ class PipelineTests(unittest.TestCase):
         self.assertIsNone(translate.call_args.kwargs["src_lang"])
 
     def test_default_gpu_pipeline_uses_large_v3_turbo_whisperx_and_hymt(self):
-        with patch.object(cli, "translate_segments", return_value=[]) as translate:
+        with patch.dict(os.environ, {}, clear=False), patch.object(cli, "translate_segments", return_value=[]) as translate:
             self.invoke("--lang", "zh")
+            self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
+            self.assertEqual(os.environ["TRANSFORMERS_OFFLINE"], "1")
         self.assertEqual(self.recognize.call_args.kwargs["model_name"], "large-v3-turbo")
         self.assertEqual(self.recognize.call_args.kwargs["mode"], "whisperx")
+        self.assertTrue(self.recognize.call_args.kwargs["local_files_only"])
         self.assertEqual(translate.call_args.kwargs["mode"], "hy-mt")
         self.assertEqual(translate.call_args.kwargs["src_lang"], "en")
         self.assertEqual(translate.call_args.kwargs["context_window"], 3)
+        self.assertTrue(translate.call_args.kwargs["local_files_only"])
+
+    def test_allow_download_disables_offline_mode(self):
+        with patch.dict(os.environ, {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}, clear=False), \
+             patch.object(cli, "translate_segments", return_value=[]) as translate:
+            self.invoke("--lang", "zh", "--allow-download")
+            self.assertEqual(os.environ["HF_HUB_OFFLINE"], "0")
+            self.assertEqual(os.environ["TRANSFORMERS_OFFLINE"], "0")
+        self.assertFalse(self.recognize.call_args.kwargs["local_files_only"])
+        self.assertFalse(translate.call_args.kwargs["local_files_only"])
 
     def test_cached_detected_language_reaches_offline_translation(self):
         self.invoke()

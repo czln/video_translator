@@ -225,6 +225,11 @@ def main():
     parser.add_argument("--model-cache-dir", default=None, help="Directory where Hugging Face/Whisper models will be downloaded/cached.")
     parser.add_argument("--hf-mirror", default=None, help="Hugging Face mirror endpoint to use (sets HF_ENDPOINT). e.g. https://hf-mirror.example.com")
     parser.add_argument("--download-models", action="store_true", help="Prefetch selected ASR, alignment, and translation models to the model cache and exit.")
+    parser.add_argument(
+        "--allow-download",
+        action="store_true",
+        help="Allow downloading missing models from Hugging Face/network at runtime (default is strict offline cache-only mode).",
+    )
     parser.add_argument("--auto-install-argos", action="store_true", help="When using offline (Argos) translator, automatically download and install the Argos language package if available.")
     parser.add_argument("--output", "-o", default=None, help="Output SRT path")
     parser.add_argument("--force", action="store_true", help="Force re-transcribe and re-translate, ignoring caches")
@@ -295,6 +300,10 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
 
+    local_files_only = not args.allow_download
+    offline_val = "1" if local_files_only else "0"
+    os.environ["HF_HUB_OFFLINE"] = offline_val
+    os.environ["TRANSFORMERS_OFFLINE"] = offline_val
     args.model_cache_dir = _configure_model_cache_env(args.model_cache_dir)
 
     source = _source_version(input_path)
@@ -316,6 +325,7 @@ def main():
                 device=args.device,
                 model_cache_dir=args.model_cache_dir,
                 mode=args.transcriber,
+                local_files_only=local_files_only,
             )
             if args.compute_type is not None:
                 transcribe_kwargs["compute_type"] = args.compute_type
@@ -359,6 +369,7 @@ def main():
                 device=args.device,
                 model_cache_dir=args.model_cache_dir,
                 context_window=args.context_window,
+                local_files_only=local_files_only,
             )
             if mode_key in ("llm", "openai"):
                 translate_kwargs.update(

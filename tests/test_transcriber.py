@@ -162,3 +162,26 @@ class TestTranscriber(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             self.module.Transcriber(device="cpu", batch_size=0)
+
+    def test_offline_is_default_and_errors_clearly_when_cache_missing(self):
+        with patch.dict(os.environ, {}, clear=False):
+            self.module.transcribe("audio.wav", device="cpu", mode="whisperx")
+            self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
+            self.assertEqual(os.environ["TRANSFORMERS_OFFLINE"], "1")
+            self.assertTrue(self.whisperx.load_model.call_args.kwargs["local_files_only"])
+
+            self.module.transcribe("audio.wav", device="cpu", mode="whisperx", local_files_only=False)
+            self.assertEqual(os.environ["HF_HUB_OFFLINE"], "0")
+            self.assertFalse(self.whisperx.load_model.call_args.kwargs["local_files_only"])
+
+            self.whisperx.load_model.side_effect = OSError("local_files_only enabled and snapshot not found")
+            with self.assertRaisesRegex(RuntimeError, "--download-models.*--allow-download"):
+                self.module.transcribe("audio.wav", device="cpu", mode="whisperx")
+            self.whisperx.load_model.side_effect = None
+
+            with tempfile.TemporaryDirectory() as cache:
+                self.whisper._MODELS = {"turbo": "https://example.test/large-v3-turbo.pt"}
+                with self.assertRaisesRegex(RuntimeError, "offline mode"):
+                    self.module.transcribe(
+                        "audio.wav", model_name="large-v3-turbo", device="cpu", mode="whisper", model_cache_dir=cache
+                    )

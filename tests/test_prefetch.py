@@ -194,6 +194,25 @@ class PrefetchTests(unittest.TestCase):
             self.assertEqual(os.environ["HF_HUB_CACHE"], expected_hf)
             self.assertEqual(os.environ["TORCH_HOME"], expected_hf)
 
+    def test_downloader_and_manifest_update_disable_offline_env_flags(self):
+        api = SimpleNamespace(list_models=lambda **kwargs: [])
+        hub = SimpleNamespace(HfApi=lambda: api, snapshot_download=Mock(return_value="cached"))
+        with TemporaryDirectory() as root, \
+             patch.dict(os.environ, {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}, clear=False), \
+             patch.dict(sys.modules, {"huggingface_hub": hub}):
+            ManifestManager(root).update_from_network()
+            self.assertEqual(os.environ["HF_HUB_OFFLINE"], "0")
+            self.assertEqual(os.environ["TRANSFORMERS_OFFLINE"], "0")
+
+        with TemporaryDirectory() as root, \
+             patch.dict(os.environ, {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}, clear=False), \
+             patch.dict(sys.modules, {"huggingface_hub": hub}):
+            ModelDownloader().download_all_models(
+                root, include_openai_whisper=False, include_faster_whisper=False, include_alignment=False
+            )
+            self.assertEqual(os.environ["HF_HUB_OFFLINE"], "0")
+            self.assertEqual(os.environ["TRANSFORMERS_OFFLINE"], "0")
+
 
 class URLDownloadTests(unittest.TestCase):
     def download(self, root, status, headers, body):

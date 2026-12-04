@@ -65,7 +65,7 @@ class TranslationTests(unittest.TestCase):
         segments = [{"text": " slow "}, {"text": "  "}, {"text": "proxy"}]
         before = os.environ.get("HTTPS_PROXY")
         with patch.dict(os.environ, https_proxy="http://old.invalid:3128"):
-            result = translate_segments(segments, "fr", proxy="http://example.invalid:3128")
+            result = translate_segments(segments, "fr", mode="online", proxy="http://example.invalid:3128")
             self.assertEqual(os.environ["https_proxy"], "http://old.invalid:3128")
         self.assertIs(result, segments)
         self.assertEqual([s["translated_text"] for s in result],
@@ -75,19 +75,19 @@ class TranslationTests(unittest.TestCase):
     def test_provider_failure_aborts_without_partial_results(self):
         segments = [{"text": "first"}, {"text": "fail"}]
         with self.assertRaisesRegex(RuntimeError, "segment 2/2.*provider unavailable"):
-            translate_segments(segments, "fr")
+            translate_segments(segments, "fr", mode="online")
         self.assertTrue(all("translated_text" not in s for s in segments))
 
     def test_missing_translation_for_nonempty_text_is_an_error(self):
         with self.assertRaisesRegex(RuntimeError, "segment 1/1"):
-            translate_segments([{"text": "empty"}], "fr")
+            translate_segments([{"text": "empty"}], "fr", mode="online")
 
     def test_hung_provider_exits_promptly(self):
         pid_file = self.modules / "worker.pid"
         started = time.monotonic()
         with patch.dict(os.environ, TRANSLATION_TEST_PID=str(pid_file)):
             with self.assertRaisesRegex(RuntimeError, "segment 1/1.*0.1"):
-                translate_segments([{"text": "hang"}], "fr", timeout=0.1)
+                translate_segments([{"text": "hang"}], "fr", mode="online", timeout=0.1)
         self.assertLess(time.monotonic() - started, 2)
         if os.name == "posix":
             pid = int(pid_file.read_text())
@@ -97,11 +97,11 @@ class TranslationTests(unittest.TestCase):
     def test_overlapping_segments_keep_their_original_deadlines(self):
         segments = [{"text": "slow"}, {"text": "late"}]
         with self.assertRaisesRegex(RuntimeError, "segment 2/2.*0.25"):
-            translate_segments(segments, "fr", timeout=0.25)
+            translate_segments(segments, "fr", mode="online", timeout=0.25)
 
     def test_queue_wait_does_not_consume_a_segments_deadline(self):
         segments = [{"text": "slow"} for _ in range(16)]
-        translate_segments(segments, "fr", timeout=0.30)
+        translate_segments(segments, "fr", mode="online", timeout=0.30)
         self.assertEqual([s["translated_text"] for s in segments], ["auto/fr/slow"] * 16)
 
     def test_argos_translation_failure_reaches_caller(self):
@@ -616,6 +616,33 @@ class TranslationTests(unittest.TestCase):
         segs = [{"text": "Line one"}, {"text": "Line two"}]
         translate_segments(segs, "zh", src_lang="en", mode="hy-mt", context_window=2)
         self.assertEqual([s["translated_text"] for s in segs], ["NO_CTX", "HAS_CTX"])
+
+    def test_translate_segments_defaults_to_offline_hymt_and_surfaces_cache_hint(self):
+        self.write_module("torch.py", """
+            class _Cuda:
+                @staticmethod
+                def is_available():
+                    return False
+            cuda = _Cuda()
+            device = str
+        """)
+        self.write_module("transformers.py", """
+            import os
+
+            class AutoTokenizer:
+                @classmethod
+                def from_pretrained(cls, model_name, **kwargs):
+                    if kwargs.get("local_files_only") and os.environ.get("HF_HUB_OFFLINE") == "1":
+                        raise OSError(f"LocalEntryNotFoundError for {model_name}")
+                    raise RuntimeError(f"online_load:{model_name}:{os.environ.get('HF_HUB_OFFLINE')}")
+
+            AutoModelForCausalLM = AutoTokenizer
+        """)
+        with self.assertRaisesRegex(RuntimeError, "tencent/HY-MT1.5-1.8B.*offline mode.*--download-models"):
+            translate_segments([{"text": "hello"}], "zh", src_lang="en")
+
+        with self.assertRaisesRegex(RuntimeError, "online_load:tencent/HY-MT1.5-1.8B:0"):
+            translate_segments([{"text": "hello"}], "zh", src_lang="en", local_files_only=False)
 
 
 if __name__ == "__main__":

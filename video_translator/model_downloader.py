@@ -99,6 +99,8 @@ class ManifestManager:
         print("Connecting to Hugging Face API to update model list...")
 
         # 1. Set environment variables (must be done before importing HfApi)
+        os.environ["HF_HUB_OFFLINE"] = "0"
+        os.environ["TRANSFORMERS_OFFLINE"] = "0"
         if proxy:
             os.environ.update(http_proxy=proxy, https_proxy=proxy, HTTP_PROXY=proxy, HTTPS_PROXY=proxy)
         if mirror:
@@ -221,6 +223,8 @@ class ModelDownloader:
         hf_dir = os.path.join(save_root, "hugging_face")
         os.makedirs(whisper_dir, exist_ok=True)
         os.makedirs(hf_dir, exist_ok=True)
+        os.environ["HF_HUB_OFFLINE"] = "0"
+        os.environ["TRANSFORMERS_OFFLINE"] = "0"
         os.environ["HF_HOME"] = hf_dir
         os.environ["HF_HUB_CACHE"] = hf_dir
         os.environ["TORCH_HOME"] = hf_dir
@@ -357,6 +361,8 @@ class ModelDownloader:
             return None
 
     def _download_from_hf(self, repo_id, filename, save_dir, repo_type):
+        os.environ["HF_HUB_OFFLINE"] = "0"
+        os.environ["TRANSFORMERS_OFFLINE"] = "0"
         endpoint = self.hf_mirror or os.getenv("HF_ENDPOINT", "original web site")
         print(f"Downloading from Hugging Face ({endpoint}): {repo_id}...")
 

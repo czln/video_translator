@@ -247,15 +247,38 @@ def validate_translator_mode(mode: str) -> None:
     resolve_hf_translation_repo(mode)
 
 
-def _prepare_hf_cache(model_cache_dir: Optional[str]) -> Dict[str, str]:
-    if not model_cache_dir:
-        return {}
-    hf_dir = os.path.join(os.path.abspath(os.fspath(model_cache_dir)), "hugging_face")
-    os.makedirs(hf_dir, exist_ok=True)
-    os.environ["HF_HOME"] = hf_dir
-    os.environ["HF_HUB_CACHE"] = hf_dir
-    os.environ["TORCH_HOME"] = hf_dir
-    return {"cache_dir": hf_dir}
+def _prepare_hf_cache(model_cache_dir: Optional[str], local_files_only: bool = True) -> Dict[str, object]:
+    offline_val = "1" if local_files_only else "0"
+    os.environ["HF_HUB_OFFLINE"] = offline_val
+    os.environ["TRANSFORMERS_OFFLINE"] = offline_val
+    kwargs: Dict[str, object] = {}
+    if local_files_only:
+        kwargs["local_files_only"] = True
+    if model_cache_dir:
+        hf_dir = os.path.join(os.path.abspath(os.fspath(model_cache_dir)), "hugging_face")
+        os.makedirs(hf_dir, exist_ok=True)
+        os.environ["HF_HOME"] = hf_dir
+        os.environ["HF_HUB_CACHE"] = hf_dir
+        os.environ["TORCH_HOME"] = hf_dir
+        kwargs["cache_dir"] = hf_dir
+    return kwargs
+
+
+def _raise_hf_load_error(exc: Exception, model_name: str, local_files_only: bool) -> None:
+    low = str(exc).lower()
+    if local_files_only and any(
+        token in low for token in ("local_files_only", "offline", "cannot find", "localentrynotfound", "not found")
+    ):
+        raise RuntimeError(
+            f"Model '{model_name}' is not available in local cache (offline mode). "
+            "Run '--download-models' first, or pass '--allow-download'."
+        ) from exc
+    if any(token in low for token in ("401", "403", "gated", "unauthorized")):
+        raise RuntimeError(
+            f"Failed to access gated model {model_name}. Accept its license on Hugging Face "
+            "and authenticate with `huggingface-cli login` or HF_TOKEN."
+        ) from exc
+    raise exc
 
 
 def _resolve_torch_device(torch_mod, device: str):
@@ -462,12 +485,13 @@ class M2M100Translator(BaseTranslator):
         model_name: str = "facebook/m2m100_418M",
         device: str = "cpu",
         model_cache_dir: Optional[str] = None,
+        local_files_only: bool = True,
     ):
         super().__init__(src_lang, target_lang)
         if not self.src_lang:
             raise RuntimeError("M2M100Translator requires 'src_lang' to be specified.")
 
-        from_pretrained_kwargs = _prepare_hf_cache(model_cache_dir)
+        from_pretrained_kwargs = _prepare_hf_cache(model_cache_dir, local_files_only=local_files_only)
 
         try:
             from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
@@ -485,8 +509,11 @@ class M2M100Translator(BaseTranslator):
         if self.dtype is not None:
             model_kwargs["torch_dtype"] = self.dtype
 
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name, **from_pretrained_kwargs)
-        self.model = AutoModelForSeq2SeqLM.from_pretrained(model_name, **model_kwargs)
+        try:
+            self.tokenizer = AutoTokenizer.from_pretrained(model_name, **from_pretrained_kwargs)
+            self.model = AutoModelForSeq2SeqLM.from_pretrained(model_name, **model_kwargs)
+        except Exception as exc:
+            _raise_hf_load_error(exc, model_name, local_files_only)
         self.model.to(self.device)
         if hasattr(self.model, "eval"):
             self.model.eval()
@@ -523,6 +550,7 @@ class NLLBTranslator(BaseTranslator):
         model_name: str = "facebook/nllb-200-distilled-600M",
         device: str = "cpu",
         model_cache_dir: Optional[str] = None,
+        local_files_only: bool = True,
     ):
         super().__init__(src_lang, target_lang)
         if not self.src_lang:
@@ -530,7 +558,7 @@ class NLLBTranslator(BaseTranslator):
 
         src_flores = _resolve_nllb_lang(self.src_lang)
         target_flores = _resolve_nllb_lang(self.target_lang)
-        from_pretrained_kwargs = _prepare_hf_cache(model_cache_dir)
+        from_pretrained_kwargs = _prepare_hf_cache(model_cache_dir, local_files_only=local_files_only)
 
         try:
             from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
@@ -548,8 +576,11 @@ class NLLBTranslator(BaseTranslator):
         if self.dtype is not None:
             model_kwargs["torch_dtype"] = self.dtype
 
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name, **from_pretrained_kwargs)
-        self.model = AutoModelForSeq2SeqLM.from_pretrained(model_name, **model_kwargs)
+        try:
+            self.tokenizer = AutoTokenizer.from_pretrained(model_name, **from_pretrained_kwargs)
+            self.model = AutoModelForSeq2SeqLM.from_pretrained(model_name, **model_kwargs)
+        except Exception as exc:
+            _raise_hf_load_error(exc, model_name, local_files_only)
         self.model.to(self.device)
         if hasattr(self.model, "eval"):
             self.model.eval()
@@ -586,11 +617,12 @@ class HYMTTranslator(BaseTranslator):
         device: str = "cpu",
         model_cache_dir: Optional[str] = None,
         max_new_tokens: int = 512,
+        local_files_only: bool = True,
     ):
         super().__init__(src_lang, target_lang)
         self.model_name = model_name
         self.max_new_tokens = max_new_tokens
-        from_pretrained_kwargs = _prepare_hf_cache(model_cache_dir)
+        from_pretrained_kwargs = _prepare_hf_cache(model_cache_dir, local_files_only=local_files_only)
 
         try:
             from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -608,8 +640,11 @@ class HYMTTranslator(BaseTranslator):
         if self.dtype is not None:
             model_kwargs["torch_dtype"] = self.dtype
 
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name, **from_pretrained_kwargs)
-        self.model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs)
+        try:
+            self.tokenizer = AutoTokenizer.from_pretrained(model_name, **from_pretrained_kwargs)
+            self.model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs)
+        except Exception as exc:
+            _raise_hf_load_error(exc, model_name, local_files_only)
         self.model.to(self.device)
         if hasattr(self.model, "eval"):
             self.model.eval()
@@ -681,6 +716,7 @@ class TranslateGemmaTranslator(BaseTranslator):
         device: str = "cpu",
         model_cache_dir: Optional[str] = None,
         max_new_tokens: int = 512,
+        local_files_only: bool = True,
     ):
         super().__init__(src_lang, target_lang)
         if not self.src_lang:
@@ -690,7 +726,7 @@ class TranslateGemmaTranslator(BaseTranslator):
         self.max_new_tokens = max_new_tokens
         self.src_code = _format_bcp47_tag(self.src_lang)
         self.target_code = _format_bcp47_tag(self.target_lang)
-        from_pretrained_kwargs = _prepare_hf_cache(model_cache_dir)
+        from_pretrained_kwargs = _prepare_hf_cache(model_cache_dir, local_files_only=local_files_only)
 
         try:
             from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -714,13 +750,7 @@ class TranslateGemmaTranslator(BaseTranslator):
             self.processor = AutoProcessor.from_pretrained(model_name, **from_pretrained_kwargs)
             self.model = AutoModelForImageTextToText.from_pretrained(model_name, **model_kwargs)
         except Exception as exc:
-            msg = str(exc)
-            if any(token in msg.lower() for token in ("401", "403", "gated", "unauthorized")):
-                raise RuntimeError(
-                    f"Failed to access gated model {model_name}. Accept its license on Hugging Face "
-                    "and authenticate with `huggingface-cli login` or HF_TOKEN."
-                ) from exc
-            raise
+            _raise_hf_load_error(exc, model_name, local_files_only)
 
         self.model.to(self.device)
         if hasattr(self.model, "eval"):
@@ -853,6 +883,7 @@ def _make_translator(
     llm_model=None,
     llm_api_key=None,
     timeout=30.0,
+    local_files_only=True,
 ):
     key = mode.strip().lower()
     if key in ("online", "google"):
@@ -873,22 +904,20 @@ def _make_translator(
 
     model_name = resolve_hf_translation_repo(mode)
     backend = _infer_hf_backend(model_name)
+    hf_kwargs = dict(
+        model_name=model_name,
+        device=device,
+        model_cache_dir=model_cache_dir,
+        local_files_only=local_files_only,
+    )
     # A single local GPU/PyTorch model must generate for one segment at a time.
     if backend == "hy-mt":
-        return HYMTTranslator(
-            src_lang, target_lang, model_name=model_name, device=device, model_cache_dir=model_cache_dir
-        ), 1
+        return HYMTTranslator(src_lang, target_lang, **hf_kwargs), 1
     if backend == "translategemma":
-        return TranslateGemmaTranslator(
-            src_lang, target_lang, model_name=model_name, device=device, model_cache_dir=model_cache_dir
-        ), 1
+        return TranslateGemmaTranslator(src_lang, target_lang, **hf_kwargs), 1
     if backend == "nllb":
-        return NLLBTranslator(
-            src_lang, target_lang, model_name=model_name, device=device, model_cache_dir=model_cache_dir
-        ), 1
-    return M2M100Translator(
-        src_lang, target_lang, model_name=model_name, device=device, model_cache_dir=model_cache_dir
-    ), 1
+        return NLLBTranslator(src_lang, target_lang, **hf_kwargs), 1
+    return M2M100Translator(src_lang, target_lang, **hf_kwargs), 1
 
 
 def _translation_worker():
@@ -1003,7 +1032,7 @@ def _collect_translations(events, total, timeout, process=None):
 def translate_segments(
     segments: List[Dict],
     target_lang: str,
-    mode: str = "online",
+    mode: str = DEFAULT_TRANSLATION_MODE,
     proxy: Optional[str] = None,
     timeout: float = 30.0,
     src_lang: Optional[str] = None,
@@ -1014,6 +1043,7 @@ def translate_segments(
     llm_api_base: Optional[str] = None,
     llm_model: Optional[str] = None,
     llm_api_key: Optional[str] = None,
+    local_files_only: bool = True,
 ) -> List[Dict]:
     """Translate each segment within its own deadline, preserving order and metadata."""
     if not math.isfinite(timeout) or timeout <= 0:
@@ -1051,11 +1081,15 @@ def translate_segments(
         llm_model=llm_model,
         llm_api_key=llm_api_key,
         timeout=timeout,
+        local_files_only=bool(local_files_only),
     )
     env = os.environ.copy()
     if proxy:
         env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy, http_proxy=proxy, https_proxy=proxy)
     env["PYTHONIOENCODING"] = "utf-8"
+    offline_val = "1" if local_files_only else "0"
+    env["HF_HUB_OFFLINE"] = offline_val
+    env["TRANSFORMERS_OFFLINE"] = offline_val
     # Isolate translation so a blocked request or native model can always be stopped cleanly.
     with subprocess.Popen(
         [sys.executable, __file__],
