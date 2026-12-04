@@ -81,7 +81,7 @@ class TestTranscriber(unittest.TestCase):
                 self.cycle = self
 
             def transcribe(self, *args, **kwargs):
-                return {"segments": [], "language": "fr"}
+                return {"segments": [{"start": 0, "end": 1, "text": "bonjour"}], "language": "fr"}
 
         for mode in ("mixed", "whisperx", "whisper"):
             with self.subTest(mode=mode):
@@ -120,3 +120,30 @@ class TestTranscriber(unittest.TestCase):
         self.assertEqual(self.asr.transcribe.call_count, 2)
         self.whisper.load_model.assert_not_called()
         self.cuda.empty_cache.assert_not_called()
+
+    def test_empty_segments_skip_whisperx_alignment(self):
+        self.asr.transcribe.return_value = {"segments": [], "language": "fr"}
+        for mode in ("mixed", "whisperx"):
+            with self.subTest(mode=mode):
+                self.whisperx.load_align_model.reset_mock()
+                segments, device, detected = self.module.transcribe_with_language(
+                    "audio.wav", device="cpu", mode=mode
+                )
+                self.assertEqual((segments, device, detected), ([], "cpu", "fr"))
+                self.whisperx.load_align_model.assert_not_called()
+
+    def test_resolve_device_without_torch_and_invalid_cuda_index(self):
+        with patch.dict(sys.modules, {"torch": None}):
+            self.assertEqual(self.module.resolve_device("auto"), "cpu")
+        with self.assertRaises(ValueError):
+            self.module.resolve_device("cuda:abc")
+        with self.assertRaises(ValueError):
+            self.module.resolve_device("cuda:-1")
+
+    def test_model_cache_sets_hf_hub_cache_and_torch_home(self):
+        with tempfile.TemporaryDirectory() as cache, patch.dict(os.environ, {}, clear=False):
+            self.module.Transcriber(device="cpu", model_cache_dir=cache)
+            expected = os.path.join(os.path.abspath(cache), "hugging_face")
+            self.assertEqual(os.environ["HF_HOME"], expected)
+            self.assertEqual(os.environ["HF_HUB_CACHE"], expected)
+            self.assertEqual(os.environ["TORCH_HOME"], expected)

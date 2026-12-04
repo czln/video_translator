@@ -1,12 +1,15 @@
+import gc
+import inspect
 import json
 import os
 import re
+import sys
 import time
 from contextlib import contextmanager
 from copy import deepcopy
 from tempfile import TemporaryDirectory
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
-from typing import List, Dict, Any, Optional
 
 # NOTE: Do not import `huggingface_hub` at module scope,
 # otherwise it may initialize before we set environment variables and
@@ -30,12 +33,24 @@ DEFAULT_MANIFEST = {
     "alignment_repos": [],
     "translation_repos": [
         DEFAULT_TRANSLATION_REPO,
-        "facebook/m2m100_1.2B"
-    ]
+        "facebook/m2m100_1.2B",
+    ],
 }
+
+
+def _supports_kwarg(func, name: str) -> bool:
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
 
 class ManifestManager:
     """Manage loading, saving, and network updates for the model manifest file."""
+
     def __init__(self, root_dir: str):
         self.filepath = os.path.join(root_dir, MANIFEST_FILENAME)
         self.data = self._load()
@@ -43,38 +58,44 @@ class ManifestManager:
     def _load(self) -> Dict[str, Any]:
         if os.path.exists(self.filepath):
             try:
-                with open(self.filepath, 'r', encoding='utf-8') as f:
+                with open(self.filepath, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    # Simple validation: reset to default if the format is too old
-                    if "whisper_map" not in data: 
-                        return deepcopy(DEFAULT_MANIFEST)
-                    return data
+                # Reset to default if the manifest structure is invalid or too old.
+                if not isinstance(data, dict) or not isinstance(data.get("whisper_map"), dict):
+                    return deepcopy(DEFAULT_MANIFEST)
+                return data
             except Exception as e:
-                print(f"Warning: Failed to load manifest {self.filepath}: {e}")
+                print(f"Warning: Failed to load manifest {self.filepath}: {e}", file=sys.stderr)
         return deepcopy(DEFAULT_MANIFEST)
 
     def save(self):
-        with TemporaryDirectory(dir=os.path.dirname(self.filepath) or '.') as scratch:
+        parent = os.path.dirname(self.filepath) or "."
+        os.makedirs(parent, exist_ok=True)
+        with TemporaryDirectory(dir=parent) as scratch:
             temporary = os.path.join(scratch, MANIFEST_FILENAME)
-            with open(temporary, 'w', encoding='utf-8') as f:
+            with open(temporary, "w", encoding="utf-8") as f:
                 json.dump(self.data, f, indent=2)
             os.replace(temporary, self.filepath)
         print(f"Manifest saved to: {self.filepath}")
 
-    def update_from_network(self, proxy: str = None, mirror: str = None):
+    def update_from_network(self, proxy: Optional[str] = None, mirror: Optional[str] = None):
         """Connect to the Hugging Face API to discover new models and update the manifest."""
         print("Connecting to Hugging Face API to update model list...")
-        
+
         # 1. Set environment variables (must be done before importing HfApi)
         if proxy:
             os.environ.update(http_proxy=proxy, https_proxy=proxy, HTTP_PROXY=proxy, HTTPS_PROXY=proxy)
         if mirror:
-            mirror = mirror.rstrip('/')
+            mirror = mirror.rstrip("/")
             os.environ["HF_ENDPOINT"] = mirror
             print(f"Using Mirror: {mirror}")
 
         from huggingface_hub import HfApi
-        api = HfApi()
+
+        api_kwargs = {}
+        if mirror and _supports_kwarg(HfApi, "endpoint"):
+            api_kwargs["endpoint"] = mirror
+        api = HfApi(**api_kwargs)
 
         def model_ids(author, search, limit):
             for model in api.list_models(author=author, search=search, limit=limit):
@@ -82,9 +103,13 @@ class ManifestManager:
 
         print("Searching for Systran/faster-whisper models...")
         prefix = "Systran/faster-whisper-"
+        whisper_map = self.data.get("whisper_map")
+        if not isinstance(whisper_map, dict):
+            whisper_map = deepcopy(DEFAULT_MANIFEST["whisper_map"])
+            self.data["whisper_map"] = whisper_map
         for repo in model_ids("Systran", "faster-whisper", 50):
             if repo.startswith(prefix):
-                self.data["whisper_map"][repo[len(prefix):]] = repo
+                whisper_map[repo[len(prefix):]] = repo
 
         print("Searching for facebook/m2m100 models...")
         discovered = {
@@ -92,7 +117,9 @@ class ManifestManager:
             if "m2m100" in repo and "ggml" not in repo.lower()
         }
         if discovered:
-            self.data["translation_repos"] = [DEFAULT_TRANSLATION_REPO] + sorted(discovered - {DEFAULT_TRANSLATION_REPO})
+            self.data["translation_repos"] = [DEFAULT_TRANSLATION_REPO] + sorted(
+                discovered - {DEFAULT_TRANSLATION_REPO}
+            )
 
         self.data["last_updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
         self.save()
@@ -100,64 +127,72 @@ class ManifestManager:
 
     @property
     def whisper_map(self) -> Dict[str, str]:
-        return self.data.get("whisper_map", DEFAULT_MANIFEST["whisper_map"])
+        mapping = self.data.get("whisper_map")
+        return mapping if isinstance(mapping, dict) else deepcopy(DEFAULT_MANIFEST["whisper_map"])
 
     @property
     def whisper_sizes(self) -> List[str]:
         keys = list(self.whisper_map.keys())
         # Custom priority ordering for whisper sizes
-        priority = ['tiny', 'base', 'small', 'medium', 'large-v2', 'large-v3']
+        priority = ["tiny", "base", "small", "medium", "large-v2", "large-v3"]
         res = [k for k in priority if k in keys]
         res += [k for k in keys if k not in priority]
         return res
 
     @property
     def translation_repos(self) -> List[str]:
-        repos = self.data.get("translation_repos", DEFAULT_MANIFEST["translation_repos"])
+        repos = self.data.get("translation_repos")
+        if not isinstance(repos, list):
+            repos = DEFAULT_MANIFEST["translation_repos"]
         # Older generated manifests sorted 1.2B before the runtime default.
         return sorted(repos, key=lambda repo: repo != DEFAULT_TRANSLATION_REPO)
 
     @property
     def alignment_repos(self) -> List[str]:
-        return self.data.get("alignment_repos", DEFAULT_MANIFEST["alignment_repos"])
+        repos = self.data.get("alignment_repos")
+        return list(repos) if isinstance(repos, list) else deepcopy(DEFAULT_MANIFEST["alignment_repos"])
 
 
 class ModelDownloader:
-    def __init__(self, proxy: str = None, hf_mirror: str = None):
+    def __init__(self, proxy: Optional[str] = None, hf_mirror: Optional[str] = None):
         self.proxy = proxy
         self.proxies = {"http": proxy, "https": proxy} if proxy else None
+        self.hf_mirror = hf_mirror.rstrip("/") if hf_mirror else None
 
-        # 设置环境变量
         if proxy:
             os.environ.update(http_proxy=proxy, https_proxy=proxy, HTTP_PROXY=proxy, HTTPS_PROXY=proxy)
-        
-        if hf_mirror:
-            hf_mirror = hf_mirror.rstrip('/')
-            os.environ["HF_ENDPOINT"] = hf_mirror
-            print(f"Hugging Face mirror set as: {hf_mirror}")
+
+        if self.hf_mirror:
+            os.environ["HF_ENDPOINT"] = self.hf_mirror
+            print(f"Hugging Face mirror set as: {self.hf_mirror}")
 
     def download_all_models(
-        self, 
-        save_root: str = "./model-cache", 
+        self,
+        save_root: str = "./model-cache",
         model_size: str = "small",
         include_openai_whisper: bool = True,
         include_faster_whisper: bool = True,
         include_alignment: bool = True,
         include_m2m100: bool = True,
-        specific_translation_repo: Optional[str] = None 
+        specific_translation_repo: Optional[str] = None,
+        alignment_languages: Optional[List[str]] = None,
     ) -> List[str]:
-        
+
         results = []
+        save_root = os.path.abspath(os.fspath(save_root))
         os.makedirs(save_root, exist_ok=True)
-        
+
         # Load the manifest
         manifest = ManifestManager(save_root)
         print(f"Using manifest from: {manifest.filepath}")
 
-        whisper_dir = os.path.join(save_root, 'whisper')
-        hf_dir = os.path.join(save_root, 'hugging_face')
+        whisper_dir = os.path.join(save_root, "whisper")
+        hf_dir = os.path.join(save_root, "hugging_face")
         os.makedirs(whisper_dir, exist_ok=True)
         os.makedirs(hf_dir, exist_ok=True)
+        os.environ["HF_HOME"] = hf_dir
+        os.environ["HF_HUB_CACHE"] = hf_dir
+        os.environ["TORCH_HOME"] = hf_dir
 
         failures = []
 
@@ -172,13 +207,20 @@ class ModelDownloader:
         def download_snapshot(repo_id):
             with attempt(repo_id):
                 from huggingface_hub import snapshot_download
-                results.append(snapshot_download(repo_id=repo_id, cache_dir=hf_dir, repo_type="model"))
+
+                kwargs = dict(repo_id=repo_id, cache_dir=hf_dir, repo_type="model")
+                if self.hf_mirror and _supports_kwarg(snapshot_download, "endpoint"):
+                    kwargs["endpoint"] = self.hf_mirror
+                results.append(snapshot_download(**kwargs))
 
         if include_openai_whisper:
             label = f"OpenAI Whisper: {model_size}"
             with attempt(label):
                 import whisper
-                whisper.load_model(model_size, device="cpu", download_root=whisper_dir)
+
+                loaded = whisper.load_model(model_size, device="cpu", download_root=whisper_dir)
+                del loaded
+                gc.collect()
                 results.append(label)
 
         if include_faster_whisper:
@@ -189,14 +231,20 @@ class ModelDownloader:
                 # Faster Whisper resolves aliases such as "large" using its installed model map.
                 with attempt(f"Faster Whisper: {model_size}"):
                     from faster_whisper.utils import download_model
+
                     results.append(download_model(model_size, cache_dir=hf_dir))
 
         if include_alignment:
-            label = "WhisperX English alignment"
-            with attempt(label):
-                import whisperx
-                whisperx.load_align_model(language_code="en", device="cpu", model_dir=hf_dir)
-                results.append(label)
+            languages = list(alignment_languages) if alignment_languages is not None else ["en"]
+            for lang in languages:
+                label = "WhisperX English alignment" if lang == "en" else f"WhisperX alignment ({lang})"
+                with attempt(label):
+                    import whisperx
+
+                    loaded = whisperx.load_align_model(language_code=lang, device="cpu", model_dir=hf_dir)
+                    del loaded
+                    gc.collect()
+                    results.append(label)
             for repo in manifest.alignment_repos:
                 download_snapshot(repo)
 
@@ -207,10 +255,8 @@ class ModelDownloader:
             raise RuntimeError("Prefetch failed:\n" + "\n".join(failures))
         return results
 
-    # 通用下载方法 (保留，但也修复延迟引用)
     def download(self, source, save_dir="./models", filename=None, repo_type="model"):
-        if not os.path.exists(save_dir):
-            os.makedirs(save_dir)
+        os.makedirs(save_dir, exist_ok=True)
 
         if source.startswith("http://") or source.startswith("https://"):
             return self._download_from_url(source, save_dir, filename)
@@ -221,18 +267,26 @@ class ModelDownloader:
         import requests
         from tqdm import tqdm
 
-        if not filename:
-            filename = os.path.basename(urlparse(url).path)
-        file_path = os.path.join(save_dir, filename)
-        first_byte = os.path.getsize(file_path) if os.path.exists(file_path) else 0
-        headers = {"Accept-Encoding": "identity"}
-        if first_byte:
-            headers["Range"] = f"bytes={first_byte}-"
         try:
+            if not filename:
+                filename = os.path.basename(urlparse(url).path)
+            if not filename or filename in (".", "..") or os.path.basename(filename) != filename:
+                raise ValueError(f"Invalid download filename: {filename!r}")
+
+            file_path = os.path.join(save_dir, filename)
+            first_byte = os.path.getsize(file_path) if os.path.isfile(file_path) else 0
+            headers = {"Accept-Encoding": "identity"}
+            if first_byte:
+                headers["Range"] = f"bytes={first_byte}-"
+
             print(f"Downloading URL: {url}")
             with requests.get(url, headers=headers, stream=True, proxies=self.proxies, timeout=60) as response:
                 content_range = response.headers.get("Content-Range", "")
-                if response.status_code == 416 and os.path.isfile(file_path) and content_range == f"bytes */{first_byte}":
+                if (
+                    response.status_code == 416
+                    and os.path.isfile(file_path)
+                    and content_range == f"bytes */{first_byte}"
+                ):
                     return file_path
                 response.raise_for_status()
 
@@ -247,46 +301,55 @@ class ModelDownloader:
                     # The server may ignore Range and return the entire file.
                     first_byte = 0
                     length = response.headers.get("Content-Length")
-                    total_size = int(length) if length and not response.headers.get("Content-Encoding") else None
+                    content_encoding = (response.headers.get("Content-Encoding") or "").strip().lower()
+                    total_size = int(length) if length and content_encoding in ("", "identity") else None
                 else:
                     raise ValueError(f"Unexpected HTTP status {response.status_code}")
 
+                bytes_written = 0
                 with open(file_path, "ab" if first_byte else "wb") as f:
                     with tqdm(total=total_size, unit="B", unit_scale=True, initial=first_byte) as progress:
                         for chunk in response.iter_content(chunk_size=1024 * 1024):
+                            if not chunk:
+                                continue
                             f.write(chunk)
+                            bytes_written += len(chunk)
                             progress.update(len(chunk))
-                    if total_size is not None and f.tell() != total_size:
-                        raise OSError(f"Incomplete download: expected {total_size} bytes, got {f.tell()}")
+                final_size = first_byte + bytes_written
+                if total_size is not None and final_size != total_size:
+                    raise OSError(f"Incomplete download: expected {total_size} bytes, got {final_size}")
             return file_path
         except Exception as e:
-            print(f"URL Download failed: {e}")
+            print(f"URL Download failed: {e}", file=sys.stderr)
             return None
 
     def _download_from_hf(self, repo_id, filename, save_dir, repo_type):
-        endpoint = os.getenv('HF_ENDPOINT', 'original web site')
+        endpoint = self.hf_mirror or os.getenv("HF_ENDPOINT", "original web site")
         print(f"Downloading from Hugging Face ({endpoint}): {repo_id}...")
-        
-        # 延迟引用
+
         from huggingface_hub import hf_hub_download, snapshot_download
-        
+
         try:
             if filename:
-                path = hf_hub_download(
+                kwargs = dict(
                     repo_id=repo_id,
                     filename=filename,
                     repo_type=repo_type,
-                    local_dir=save_dir
+                    local_dir=save_dir,
                 )
-                return path
+                if self.hf_mirror and _supports_kwarg(hf_hub_download, "endpoint"):
+                    kwargs["endpoint"] = self.hf_mirror
+                return hf_hub_download(**kwargs)
             else:
-                path = snapshot_download(
-                    repo_id=repo_id, 
-                    revision="main", 
-                    cache_dir=save_dir, 
-                    repo_type=repo_type
+                kwargs = dict(
+                    repo_id=repo_id,
+                    revision="main",
+                    cache_dir=save_dir,
+                    repo_type=repo_type,
                 )
-                return path
+                if self.hf_mirror and _supports_kwarg(snapshot_download, "endpoint"):
+                    kwargs["endpoint"] = self.hf_mirror
+                return snapshot_download(**kwargs)
         except Exception as e:
-            print(f"HF Download failed: {e}")
+            print(f"HF Download failed: {e}", file=sys.stderr)
             return None

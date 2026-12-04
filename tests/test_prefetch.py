@@ -130,6 +130,53 @@ class PrefetchTests(unittest.TestCase):
                 manifest.update_from_network()
             self.assertEqual(path.read_bytes(), previous)
 
+    def test_preview_shows_never_instead_of_none_for_default_manifest(self):
+        with TemporaryDirectory() as root:
+            result = subprocess.run(
+                [sys.executable, "-S", "-m", "video_translator.prefetch",
+                 "--model-cache-dir", root, "--preview"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Last Updated: Never", result.stdout)
+            self.assertNotIn("Last Updated: None", result.stdout)
+
+    def test_non_dict_manifest_falls_back_to_default(self):
+        with TemporaryDirectory() as root:
+            Path(root, "model_manifest.json").write_text(json.dumps(["whisper_map"]), encoding="utf-8")
+            manifest = ManifestManager(root)
+            self.assertIsInstance(manifest.whisper_map, dict)
+            self.assertIn("small", manifest.whisper_map)
+
+    def test_download_all_models_honors_alignment_languages_and_mirror_endpoint(self):
+        align = Mock()
+        endpoints = []
+
+        def snapshot_download(repo_id, cache_dir, repo_type, endpoint=None):
+            endpoints.append((repo_id, endpoint))
+            return os.path.join(cache_dir, repo_id)
+
+        modules = {
+            "whisperx": SimpleNamespace(load_align_model=align),
+            "huggingface_hub": SimpleNamespace(snapshot_download=snapshot_download),
+        }
+        with TemporaryDirectory() as root, patch.dict(os.environ, {}, clear=False), patch.dict(sys.modules, modules):
+            ModelDownloader(hf_mirror="https://mirror.example.test/").download_all_models(
+                root,
+                include_openai_whisper=False,
+                alignment_languages=["fr"],
+            )
+            expected_hf = os.path.join(os.path.abspath(root), "hugging_face")
+            align.assert_called_once_with(language_code="fr", device="cpu", model_dir=expected_hf)
+            self.assertEqual(endpoints, [
+                ("Systran/faster-whisper-small", "https://mirror.example.test"),
+                ("facebook/m2m100_418M", "https://mirror.example.test"),
+            ])
+            self.assertEqual(os.environ["HF_HOME"], expected_hf)
+            self.assertEqual(os.environ["HF_HUB_CACHE"], expected_hf)
+            self.assertEqual(os.environ["TORCH_HOME"], expected_hf)
+
 
 class URLDownloadTests(unittest.TestCase):
     def download(self, root, status, headers, body):
@@ -164,3 +211,20 @@ class URLDownloadTests(unittest.TestCase):
             self.assertEqual(self.download(root, 206, {"Content-Range": "bytes 2-3/4"}, b"le"), str(path))
             self.assertEqual(path.read_bytes(), b"file")
             self.assertEqual(self.download(root, 416, {"Content-Range": "bytes */4"}, b""), str(path))
+
+    def test_identity_content_encoding_enforces_content_length_and_rejects_bad_filename(self):
+        with TemporaryDirectory() as root:
+            # Truncated body with Content-Encoding: identity must fail completeness check.
+            result = self.download(
+                root, 200, {"Content-Length": "10", "Content-Encoding": "identity"}, b"short"
+            )
+            self.assertIsNone(result)
+
+            # Trailing-slash URL without filename must fail cleanly instead of targeting save_dir.
+            modules = {
+                "requests": SimpleNamespace(get=Mock()),
+                "tqdm": SimpleNamespace(tqdm=MagicMock()),
+            }
+            with patch.dict(sys.modules, modules):
+                self.assertIsNone(ModelDownloader().download("https://example.test/models/", root))
+                modules["requests"].get.assert_not_called()
